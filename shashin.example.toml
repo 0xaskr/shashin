@@ -32,9 +32,12 @@ workers = 8
 
 [cluster]
 knn = 30
-min_similarity = 0.60
+min_similarity = 0.60       # DINOv2/SigLIP/EG2: 0.5-0.6; SSCD-like copy embeddings: 0.25-0.3
 min_cluster = 3
 max_day_gap = 2
+# Algorithm options: leave unset for the algorithm's default (`shashin cluster --list`).
+# resolution = 1.0          # graph: higher = smaller sets
+# mutual = true             # graph: keep only mutual kNN edges
 
 [photos]
 sscd_model = "~/shashin-env/models/sscd_disc_mixup.torchscript.pt"

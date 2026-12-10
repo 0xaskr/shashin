@@ -103,9 +103,18 @@ def run(cfg, args) -> int:
                      _os.path.join(cfg.work, "order.csv")) if _os.path.isfile(p)), None)
     units = _units_from(units_path)
     order = _order_from(order_path)
+    series = None
+    meta = getattr(plan, "meta", None) or {}
+    # a plan written by plan.builder carries its units/order/series in plan_meta.json
+    if units is None and isinstance(meta.get("units"), list):
+        units = [dict(u) for u in meta["units"] if isinstance(u, dict)]
+    if order is None and isinstance(meta.get("order"), dict):
+        order = {str(k): str(v) for k, v in meta["order"].items()}
+    if isinstance(meta.get("series"), list):
+        series = [list(s) for s in meta["series"] if isinstance(s, (list, tuple))]
 
     ctx = ReviewContext.from_cfg(cfg, plan, catalog=catalog, groups=groups,
-                                 units=units, order=order)
+                                 units=units, order=order, series=series)
     report = review(ctx)
     if args.json:
         print(json.dumps(report.to_json(), ensure_ascii=False, indent=1))

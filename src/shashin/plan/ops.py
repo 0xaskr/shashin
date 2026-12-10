@@ -47,11 +47,11 @@ def _norm(moves: Iterable) -> list[dict]:
             else:
                 raise CollisionError(f"a move is (src, dst) or (src, dst, src_area, dst_area), got {m!r}")
             role, keeper = None, None
-        src, dst = P.rel(src), P.rel(dst)
         if not valid_rel(src):
             raise CollisionError(f"bad source path {src!r}")
         if not valid_rel(dst):
             raise CollisionError(f"bad destination path {dst!r}")
+        src, dst = P.rel(src), P.rel(dst)
         out.append({"src": src, "dst": dst, "src_area": src_area, "dst_area": dst_area,
                     "role": role, "keeper": keeper,
                     "src_key": (src_area, P.key(src)), "dst_key": (dst_area, P.key(dst))})
@@ -194,7 +194,7 @@ def _media_with_stem(cat, media_rel: str) -> list:
         return []
     out = []
     for s in cat.by_folder.get(f.folder, []):
-        if s.kind != "sidecar" and s.stem.casefold() == f.stem.casefold():
+        if s.kind in ("image", "video") and s.stem.casefold() == f.stem.casefold():
             out.append(s)
     return out
 
@@ -211,7 +211,10 @@ def shared_sidecars(cat) -> list[dict]:
         sidecars: dict[str, list[str]] = {}
         for f in files:
             key = f.stem.casefold()
-            (sidecars if f.kind == "sidecar" else media).setdefault(key, []).append(f.rel)
+            if f.kind == "sidecar":
+                sidecars.setdefault(key, []).append(f.rel)
+            elif f.kind in ("image", "video"):
+                media.setdefault(key, []).append(f.rel)
         for stem, scs in sidecars.items():
             if len(media.get(stem, [])) > 1:
                 out.append({"folder": folder, "stem": stem, "media": sorted(media[stem]),

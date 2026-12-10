@@ -43,7 +43,14 @@ def valid_rel(relpath: str) -> bool:
     Rejecting ``..`` and absolute forms is a safety property: the executor builds
     absolute paths with ``Root.abs``, so a ``..`` component would leave the root.
     """
-    r = P.rel(relpath)
+    raw = str(relpath)
+    if "\\" in raw or "\x00" in raw:
+        return False
+    if raw.startswith("/"):
+        return False
+    if len(raw) > 1 and raw[1] == ":" and raw[0].isalpha():
+        return False
+    r = P.rel(raw)
     if not r:
         return False
     for part in r.split("/"):
@@ -129,12 +136,14 @@ class State:
         return st
 
     @classmethod
-    def from_disk(cls, cfg, kind_of=None) -> "State":
-        """Read-only snapshot of both configured roots (metadata only).
+    def from_disk(cls, cfg, kind_of=None, with_size: bool = False) -> "State":
+        """Read-only snapshot of both configured roots (names only by default).
 
         Used by the executor: a dry run must see the tree exactly as apply will.
-        Missing roots are simply absent; an unreadable directory is recorded in
-        ``unreadable`` rather than aborting the whole walk.
+        A per-file ``stat`` is skipped unless ``with_size`` is set, because it
+        dominates the walk on a large library; the executor records the real size
+        when it executes a move. Missing roots are simply absent; an unreadable
+        directory is recorded in ``unreadable`` rather than aborting the walk.
         """
         st = cls()
         kind_of = kind_of or getattr(cfg, "kind_of", None) or (lambda r: "other")
@@ -146,10 +155,10 @@ class State:
         for area, base in roots:
             if not os.path.isdir(wpath(base)):
                 continue
-            st._walk(area, "", wpath(base), kind_of)
+            st._walk(area, "", wpath(base), kind_of, with_size)
         return st
 
-    def _walk(self, area: str, rel: str, absdir: str, kind_of) -> None:
+    def _walk(self, area: str, rel: str, absdir: str, kind_of, with_size: bool) -> None:
         try:
             it = os.scandir(absdir)
         except OSError:
@@ -166,15 +175,18 @@ class State:
                     self.unreadable.append(f"{area}:{child or de.name}")
                     continue
                 if is_dir:
-                    self.add_dir(area, child, origin=child)
-                    self._walk(area, child, wpath(os.path.join(absdir, de.name)), kind_of)
+                    self.add_dir(area, child, origin=child, ensure=False)
+                    self._walk(area, child, wpath(os.path.join(absdir, de.name)),
+                               kind_of, with_size)
                 else:
-                    try:
-                        size = de.stat(follow_symlinks=False).st_size
-                    except OSError:
-                        size = 0
+                    size = 0
+                    if with_size:
+                        try:
+                            size = de.stat(follow_symlinks=False).st_size
+                        except OSError:
+                            size = 0
                     self.add_file(area, child, size=size, kind=kind_of(child),
-                                  origin=child, origin_area=area)
+                                  origin=child, origin_area=area, ensure=False)
 
     # ------------------------------------------------------------------ mutate
     def _invalidate(self) -> None:
@@ -182,7 +194,7 @@ class State:
 
     def add_file(self, area: str, rel: str, size: int = 0, kind: str = "other",
                  origin: str | None = None, origin_area: str | None = None,
-                 tmp: bool = False) -> Entry | None:
+                 tmp: bool = False, ensure: bool = True) -> Entry | None:
         if not valid_rel(rel):
             self.unreadable.append(f"{area}:{rel}")
             return None
@@ -197,7 +209,8 @@ class State:
             if origin is not None:
                 old.origin, old.origin_area = origin, origin_area
             return old
-        self._ensure_parents(area, rel)
+        if ensure and not self._ensure_parents(area, rel):
+            return None
         e = Entry(area=area, rel=rel, kind=kind, size=size,
                   origin=rel if origin is None else origin,
                   origin_area=area if origin_area is None else origin_area, tmp=tmp)
@@ -205,14 +218,16 @@ class State:
         self._invalidate()
         return e
 
-    def add_dir(self, area: str, rel: str, origin: str | None = None) -> Entry | None:
+    def add_dir(self, area: str, rel: str, origin: str | None = None,
+                ensure: bool = True) -> Entry | None:
         rel = P.rel(rel)
         if not rel:
             return None
         if not valid_rel(rel):
             self.unreadable.append(f"{area}:{rel}")
             return None
-        self._ensure_parents(area, rel)
+        if ensure:
+            self._ensure_parents(area, rel)
         k = (area, P.key(rel))
         old = self.entries.get(k)
         if old is not None:
@@ -322,13 +337,14 @@ class State:
         except Exception as exc:  # noqa: BLE001 - report, do not crash the review
             return False, f"bad op shape: {exc}"
         if op.op == "mkdir":
-            return self._mkdir(P.rel(op.src) if op.src else "", P.rel(op.dst), op.dst_area)
-        src = P.rel(op.src)
-        dst = P.rel(op.dst)
-        if not valid_rel(src):
+            if not valid_rel(op.dst):
+                return False, "bad destination path"
+            return self._mkdir("", P.rel(op.dst), op.dst_area)
+        if not valid_rel(op.src):
             return False, "bad source path"
-        if not valid_rel(dst):
+        if not valid_rel(op.dst):
             return False, "bad destination path"
+        src, dst = P.rel(op.src), P.rel(op.dst)
         src_entry = self.get(op.src_area, src)
         if src_entry is None:
             return False, "source missing"
@@ -479,6 +495,10 @@ class SimResult:
     batch_sorted: bool = True
     n_ops: int = 0
     n_actions: int = 0
+    #: id(op) -> (origin area, origin rel): which original file the op moved.
+    #: Lets the review compare file *identity* instead of paths (a replacement
+    #: can move a better version onto the name the worse copy just left).
+    provenance: dict[int, tuple[str, str]] = field(default_factory=dict)
 
     @property
     def ok(self) -> bool:
@@ -489,6 +509,10 @@ class SimResult:
 
     def origin_at(self, area: str, rel: str) -> str | None:
         return self.state.origin_at(area, rel)
+
+    def op_origin(self, op: Op) -> tuple[str, str] | None:
+        """(origin area, origin rel) of the file ``op`` moved, None for a dir op."""
+        return self.provenance.get(id(op))
 
     def summary(self) -> dict:
         quarantined = sum(1 for a, _ in self.final.values() if a == QUAR)
@@ -532,9 +556,16 @@ def simulate(plan: Plan, cat=None, state: State | None = None,
                     n_actions=len(plan.actions), n_ops=sum(len(a.ops) for a in plan.actions))
     for action in plan.actions:
         for op in action.ops:
+            origin = None
+            if op.op != "mkdir":
+                entry = state.get(op.src_area, op.src)
+                if entry is not None and not entry.is_dir:
+                    origin = (entry.origin_area or entry.area, entry.origin)
             ok, reason = state.apply(op)
             if not ok:
                 sim.refused.append(Refusal(action.id, op, reason))
+            elif origin is not None:
+                sim.provenance[id(op)] = origin
     sim.final_all = state.final_map()
     sim.final = {origin: place for (area, origin), place in sim.final_all.items()
                  if area == LIB}

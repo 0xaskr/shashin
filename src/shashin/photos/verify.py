@@ -248,6 +248,12 @@ def verify_many(cfg, pairs, workers: int = 1) -> list[tuple[str, str, Verdict]]:
 
     ``pairs`` is an iterable of ``(rel_a, rel_b)``. The result keeps the input order
     and pairs every verdict with its own relative paths.
+
+    A plain ``fork`` pool is used on POSIX on purpose: the default ``forkserver`` (and
+    ``spawn``) bootstrap re-imports the main module in every worker, which fails when
+    shashin is started as ``python -m shashin`` (an unguarded ``__main__``). The workers
+    only touch OpenCV/NumPy/Pillow and are pinned to one OpenCV thread, so forking is
+    safe here.
     """
     todo = [(P.rel(a), P.rel(b)) for a, b in pairs]
     if workers <= 1 or len(todo) <= 1:
@@ -255,6 +261,7 @@ def verify_many(cfg, pairs, workers: int = 1) -> list[tuple[str, str, Verdict]]:
         return [(a, b, verify_pair(os.path.join(root, *a.split("/")),
                                    os.path.join(root, *b.split("/")))) for a, b in todo]
     import multiprocessing as mp
+    ctx = mp.get_context("fork") if os.name != "nt" else mp.get_context()
     tasks = [(cfg.lib.native, a, b) for a, b in todo]
-    with mp.Pool(workers, initializer=_init_worker) as pool:
+    with ctx.Pool(workers, initializer=_init_worker) as pool:
         return list(pool.imap(_verify_rel, tasks, chunksize=4))

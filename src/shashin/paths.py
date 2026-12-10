@@ -34,6 +34,47 @@ def key(p: str) -> str:
     return rel(p).casefold()
 
 
+_RESERVED = re.compile(r"^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(\..*)?$", re.I)
+_ILLEGAL = re.compile(r'[<>:"|?*\x00-\x1f]')
+
+
+class UnsafePath(ValueError):
+    """A relative path that could leave its root or is not a valid NTFS name."""
+
+
+def check_rel(p: str, strict: bool = True) -> str:
+    """Validate a relative path from a plan or a log; return it normalised.
+
+    Always rejected, because the path could leave its root or name something else:
+    empty paths, absolute paths (leading '/', drive letters, UNC), '.' and '..'
+    components, ':' anywhere (drive prefixes and NTFS alternate data streams), NUL.
+
+    ``strict`` (for names a plan *creates*) also rejects what NTFS cannot store or
+    silently changes: other illegal characters, a component ending in '.' or ' ',
+    and reserved device names (CON, NUL, COM1, LPT1, ... with or without extension).
+    Sources (existing files) are checked with ``strict=False``.
+    """
+    if not isinstance(p, str) or not p:
+        raise UnsafePath("unsafe path: empty path")
+    raw = p.replace("\\", "/")
+    if raw.startswith("/") or _DRIVE.match(p) or ":" in raw or "\x00" in raw:
+        raise UnsafePath(f"unsafe path: not a plain relative path: {p!r}")
+    r = rel(raw)
+    if not r:
+        raise UnsafePath("unsafe path: empty path")
+    for c in r.split("/"):
+        if c in (".", ".."):
+            raise UnsafePath(f"unsafe path: '{c}' component in {p!r}")
+        if strict:
+            if _ILLEGAL.search(c):
+                raise UnsafePath(f"unsafe path: illegal character in {p!r}")
+            if c != c.rstrip(". "):
+                raise UnsafePath(f"unsafe path: component ends in '.' or space in {p!r}")
+            if _RESERVED.match(c):
+                raise UnsafePath(f"unsafe path: reserved device name in {p!r}")
+    return r
+
+
 def parent(p: str) -> str:
     p = rel(p)
     i = p.rfind("/")
@@ -107,12 +148,20 @@ class Root:
         return native(self.path).rstrip("\\/")
 
     def abs(self, relpath: str) -> str:
-        """Native absolute path of a relative path."""
-        r = rel(relpath)
-        if not r:
+        """Native absolute path of a relative path; never outside the root.
+
+        Raises ``UnsafePath`` for '..', absolute paths, drive prefixes and ':'
+        (see ``check_rel``), so a hand-edited plan cannot address other files.
+        """
+        if rel(relpath) == "":
             return self.native
+        r = check_rel(relpath, strict=False)
         sep = "\\" if os.name == "nt" else "/"
-        return self.native + sep + r.replace("/", sep)
+        out = self.native + sep + r.replace("/", sep)
+        base = os.path.normpath(self.native)
+        if os.path.commonpath([base, os.path.normpath(out)]) != base:  # belt and braces
+            raise UnsafePath(f"unsafe path: {relpath!r} resolves outside {self.path!r}")
+        return out
 
     def to_rel(self, abspath: str) -> str | None:
         """Relative path of a native or foreign absolute path, None when outside."""

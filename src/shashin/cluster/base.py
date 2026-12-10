@@ -38,6 +38,12 @@ def register(name: str):
     return deco
 
 
+def available_clusterers() -> dict[str, type]:
+    """Registered clusterers by name (imports the built-ins, which import nothing heavy)."""
+    from . import algorithms  # noqa: F401  (registers built-ins)
+    return dict(_REGISTRY)
+
+
 def get_clusterer(cfg: Config, name: str) -> "Clusterer":
     from . import algorithms  # noqa: F401  (registers built-ins)
     if name not in _REGISTRY:

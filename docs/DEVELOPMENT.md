@@ -2,8 +2,8 @@
 
 ## Layout and workflow
 
-- Working copy (edit here): `C:\Users\mail\Documents\deepseek-harness\default-workspace\shashin-proj`
-  (WSL: `/mnt/c/Users/mail/Documents/deepseek-harness/default-workspace/shashin-proj`).
+- Working copy (edit here): `$SHASHIN_WC`, for example a Windows folder seen from WSL as
+  `/mnt/c/...`. Machine-specific paths live in the developer's environment, not here.
 - Git checkout (WSL): `~/projects/shashin`, remote `github.com/0xaskr/shashin` (public).
   `dev/sync.sh` mirrors the working copy into it; only the integrator commits and pushes.
 - Python: the GPU venv `~/shashin-env/venv/bin/python` (Python 3.14, torch 2.15 + CUDA,

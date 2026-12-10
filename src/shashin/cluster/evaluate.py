@@ -34,7 +34,6 @@ from collections import Counter, defaultdict
 
 import numpy as np
 
-from .. import paths as P
 from .truth import Truth
 
 NOISE = -1
@@ -44,8 +43,15 @@ SETS_IN_ROW = 8     # true sets spelled out per over-merge row
 
 # --------------------------------------------------------------- items
 def _items(clustering, truth: Truth, photo_groups: dict[str, str] | None = None):
-    """(representative rel, predicted cluster, true label) per evaluated item."""
-    label_of = truth.label_of
+    """(representative rel, predicted cluster, true label) per evaluated item.
+
+    Only labelled images that the clustering was actually run on (present in
+    ``clustering.assign``) are scored: a clustering of a subset must not be punished
+    for the images of the library that were never its input. The rest is reported as
+    ``labelled_outside_input``.
+    """
+    covered = set(clustering.assign)
+    label_of = {r: lab for r, lab in truth.label_of.items() if r in covered}
     if not photo_groups:
         return [(r, int(clustering.of(r)), label_of[r]) for r in sorted(label_of)]
     groups: dict[str, list[str]] = defaultdict(list)
@@ -84,7 +90,8 @@ def _contingency(pred, true):
 
 # --------------------------------------------------------------- metrics
 def b_cubed(pred, true) -> dict:
-    """B-cubed precision/recall/F1 over items (noise already made singletons)."""
+    """B-cubed precision/recall/F1 over items (noise counted as singleton clusters)."""
+    pred = _singleton(pred)
     n = len(pred)
     if n == 0:
         return {"precision": 0.0, "recall": 0.0, "f1": 0.0}
@@ -96,7 +103,8 @@ def b_cubed(pred, true) -> dict:
 
 
 def pairwise(pred, true) -> dict:
-    """Pairwise precision/recall/F1 (a 0/0 denominator counts as 1)."""
+    """Pairwise precision/recall/F1 (noise counted as singleton clusters)."""
+    pred = _singleton(pred)
     pc, tc, pair = _contingency(pred, true)
     pred_pairs = sum(c * (c - 1) // 2 for c in pc.values())
     true_pairs = sum(c * (c - 1) // 2 for c in tc.values())
@@ -169,9 +177,12 @@ def _purity_rows(pred, true):
 
 def _cross_folder(clustering, truth: Truth) -> dict:
     """What labelled clusters pulled in from download and collection folders."""
+    covered = set(clustering.assign)
     labelled: Counter = Counter()       # cluster -> labelled images
     per_cluster_set: dict[int, Counter] = defaultdict(Counter)  # cluster -> true set counts
     for r, lab in truth.label_of.items():
+        if r not in covered:
+            continue
         p = int(clustering.of(r))
         if p >= 0:
             labelled[p] += 1
@@ -179,7 +190,7 @@ def _cross_folder(clustering, truth: Truth) -> dict:
     unl: dict[str, Counter] = {"download": Counter(), "collection": Counter()}
     totals: Counter = Counter()
     for r, why in truth.unlabeled.items():
-        if why not in unl:
+        if r not in covered or why not in unl:
             continue
         totals[why] += 1
         p = int(clustering.of(r))
@@ -222,14 +233,18 @@ def evaluate(clustering, truth: Truth, catalog=None,
     td = [t for _, _, t in items]
     n = len(items)
 
+    covered = set(clustering.assign)
+    inside = [r for r in truth.label_of if r in covered]
     pred_clustered = int((pd >= 0).sum())
     noise_items = n - pred_clustered
-    noise_img = sum(1 for r in truth.label_of if int(clustering.of(r)) < 0)
-    n_labelled_img = len(truth.label_of)
+    noise_img = sum(1 for r in inside if int(clustering.of(r)) < 0)
+    n_labelled_img = len(inside)
 
     result: dict = {
         "items": n,
         "labelled_images": n_labelled_img,
+        "truth_labelled_images": len(truth.label_of),
+        "labelled_outside_input": len(truth.label_of) - n_labelled_img,
         "photo_groups_counted_once": bool(photo_groups),
         "metrics": {},
         "noise": {
@@ -252,6 +267,7 @@ def evaluate(clustering, truth: Truth, catalog=None,
         "split_budget": {},
         "truth_sets": [],
         "cross_folder": {},
+        "truth_meta": dict(truth.meta),
         "clustering_meta": dict(clustering.meta),
     }
     if n == 0:
@@ -377,7 +393,8 @@ def summary_text(result: dict) -> str:
     """A short human-readable report (real folder names appear in the work dir only)."""
     m = result.get("metrics", {})
     lines = [
-        f"items {result.get('items', 0)}  labelled images {result.get('labelled_images', 0)}",
+        f"items {result.get('items', 0)}  labelled images {result.get('labelled_images', 0)}  "
+        f"(truth total {result.get('truth_labelled_images', 0)})",
         f"B-cubed P {m.get('precision', 0):.4f}  R {m.get('recall', 0):.4f}  F1 {m.get('f1', 0):.4f}",
         f"pairwise P {m.get('pairwise_precision', 0):.4f}  R {m.get('pairwise_recall', 0):.4f}  "
         f"F1 {m.get('pairwise_f1', 0):.4f}",
@@ -392,4 +409,7 @@ def summary_text(result: dict) -> str:
         f"labelled and unlabelled; "
         f"{result.get('cross_folder', {}).get('unlabeled_attached_to_labelled', 0)} unlabelled attached",
     ]
+    outside = result.get("labelled_outside_input", 0)
+    if outside:
+        lines.append(f"labelled images outside the clustering input: {outside}")
     return "\n".join(lines) + "\n"

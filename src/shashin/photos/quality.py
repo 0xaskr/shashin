@@ -226,14 +226,14 @@ def fill_quality(cfg, cat, rels, workers: int = 1, stats: Counter | None = None)
         todo.append(f)
     if not todo:
         return stats
-    root = cfg.lib.native
 
     def one(f):
-        rel = f.rel
-        return f, measure(f"{root}/{rel}")
+        return f, measure(cfg.lib.abs(f.rel))
 
-    rows = [one(f) for f in todo] if workers <= 1 else list(
-        ThreadPoolExecutor(max_workers=workers).map(one, todo))
+    rows = [one(f) for f in todo] if workers <= 1 else None
+    if rows is None:
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            rows = list(ex.map(one, todo))
     for f, row in rows:
         if row["error"]:
             stats["error"] += 1

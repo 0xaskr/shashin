@@ -200,6 +200,10 @@ def _guard(cfg, op: Op) -> str:
     """Static safety checks that need no disk access. Returns a reason or ''."""
     if op.op not in ("move", "rename", "mkdir"):
         return f"unknown op {op.op!r}"
+    try:
+        op.validate_shape()
+    except Exception as exc:  # noqa: BLE001 - report instead of touching anything
+        return f"bad op shape: {exc}"
     if op.src_area not in AREAS or op.dst_area not in AREAS:
         return f"bad area {op.src_area!r} -> {op.dst_area!r}"
     for area, rel in ((op.src_area, op.src), (op.dst_area, op.dst)):
@@ -210,11 +214,6 @@ def _guard(cfg, op: Op) -> str:
         hit = _excluded(cfg, rel)
         if hit is not None:
             return f"path is inside excluded folder {hit!r}: {area}:{rel}"
-    if op.op == "rename":
-        try:
-            op.validate_shape()
-        except Exception as exc:  # noqa: BLE001
-            return f"bad rename: {exc}"
     return ""
 
 

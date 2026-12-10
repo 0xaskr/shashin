@@ -75,6 +75,7 @@ class EmbedCfg:
     workers: int = 8
     image_size: int = 0        # backend default when 0
     hf_endpoint: str = ""      # e.g. a mirror; empty = library default
+    checkpoint: int = 2000     # save a partial set every N embedded images (0 = only at the end)
 
 
 @dataclass
@@ -84,6 +85,23 @@ class ClusterCfg:
     min_cluster: int = 3
     max_day_gap: int = 2             # a set is shot within a few days
     folder_prior: float = 0.05       # bonus for neighbours in the same folder
+    device: str = "auto"             # kNN device: auto | cuda | cpu | numpy
+    fake_time_span: float = 60.0     # a folder whose > fake_time_files capture times
+    fake_time_files: int = 10        #   span less than this many seconds has no real times
+    # Algorithm options. None = the algorithm's own default (`shashin cluster --list`);
+    # the algorithms disagree on some of them (graph uses mutual kNN, agglo does not).
+    mutual: bool | None = None
+    resolution: float | None = None
+    link_similarity: float | None = None
+    community: str | None = None
+    max_comm_size: int | None = None
+    seed: int | None = None
+    split_max_size: int | None = None
+    min_samples: int | None = None
+    pca: int | None = None
+    cluster_selection_epsilon: float | None = None
+    max_points: int | None = None
+    max_cluster_size: int | None = None
 
 
 @dataclass
@@ -218,7 +236,12 @@ def _first_existing(*paths: str) -> str | None:
 
 
 def _merge(obj: Any, data: dict[str, Any], where: str) -> None:
-    """Merge a TOML table into a dataclass, rejecting unknown keys."""
+    """Merge a TOML table into a dataclass, rejecting unknown keys and wrong types.
+
+    A wrong type is an error, not a coercion: ``exclude = "AI folder"`` (a string
+    where a list is expected) would otherwise be iterated character by character
+    and silently stop excluding the folder.
+    """
     names = {f.name: f for f in dataclasses.fields(obj)}
     for k, v in data.items():
         if k not in names:
@@ -228,5 +251,23 @@ def _merge(obj: Any, data: dict[str, Any], where: str) -> None:
             if not isinstance(v, dict):
                 raise TypeError(f"config: '{where}{k}' must be a table")
             _merge(cur, v, f"{where}{k}.")
-        else:
-            setattr(obj, k, v)
+            continue
+        _check_type(f"{where}{k}", cur, v)
+        setattr(obj, k, v)
+
+
+def _check_type(name: str, default: Any, value: Any) -> None:
+    if default is None or value is None:
+        return                                   # optional keys (None = algorithm default)
+    if isinstance(default, bool) or isinstance(value, bool):
+        ok = isinstance(default, bool) and isinstance(value, bool)
+    elif isinstance(default, float):
+        ok = isinstance(value, (int, float))
+    elif isinstance(default, list):
+        ok = isinstance(value, list) and all(isinstance(x, str) for x in value) \
+            if all(isinstance(x, str) for x in default) else isinstance(value, list)
+    else:
+        ok = isinstance(value, type(default))
+    if not ok:
+        raise TypeError(f"config: '{name}' must be {type(default).__name__}, "
+                        f"got {type(value).__name__}")

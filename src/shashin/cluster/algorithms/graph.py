@@ -24,7 +24,7 @@ class GraphClusterer(UnitClusterer):
     """kNN graph + Leiden/Louvain/component communities."""
 
     options = {
-        "mutual": False,          # keep only edges that are in both rows' kNN lists
+        "mutual": True,           # keep only edges that are in both rows' kNN lists
         "resolution": 1.0,        # Leiden/Louvain resolution: higher = smaller sets
         "link_similarity": 0.0,   # fallback split threshold; 0 = a bit above min_similarity
         "community": "auto",      # auto | leiden | louvain | components (tests, no deps)

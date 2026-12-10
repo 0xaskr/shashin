@@ -120,3 +120,20 @@ class Tiers:
     def coser(self, folder: str) -> str:
         ps = P.parts(folder)
         return ps[0] if ps else ""
+
+
+def missing_excludes(cfg: Config, cat) -> list[str]:
+    """Configured ``exclude`` entries that name no folder of the catalog.
+
+    An entry with a typo excludes nothing and would let a plan touch the folder it
+    was meant to protect, so commands that plan or apply must stop on any result.
+    """
+    folders = {P.key(f) for f in cat.folders()}
+    return [e for e in cfg.exclude if P.key(e) not in folders]
+
+
+def require_excludes(cfg: Config, cat) -> None:
+    """Raise ``ValueError`` when an ``exclude`` entry matches no catalog folder."""
+    bad = missing_excludes(cfg, cat)
+    if bad:
+        raise ValueError(f"config: exclude entries match no folder: {bad!r}")

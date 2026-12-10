@@ -25,9 +25,8 @@ def add_parser(sub) -> None:
 # --------------------------------------------------------------- shared helpers
 def available() -> dict[str, type]:
     """Registered clusterers, importing the built-ins (no heavy imports there)."""
-    from ..cluster import base
-    from ..cluster import algorithms  # noqa: F401  (registers graph/hdbscan/agglo)
-    return dict(base._REGISTRY)
+    from ..cluster.base import available_clusterers
+    return available_clusterers()
 
 
 def known_options(name: str) -> dict[str, object]:

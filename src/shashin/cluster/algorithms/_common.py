@@ -122,21 +122,8 @@ def components(n: int, a: np.ndarray, b: np.ndarray) -> np.ndarray:
     return lab.astype(np.int64)
 
 
-def groups_of(labels: np.ndarray) -> list[np.ndarray]:
-    """Member indices of every label >= 0, in label order."""
-    labels = np.asarray(labels)
-    order = np.argsort(labels, kind="stable")
-    ls = labels[order]
-    cuts = np.nonzero(np.diff(ls))[0] + 1
-    return [g for g in np.split(order, cuts) if len(g) and labels[g[0]] >= 0]
-
-
 def auto_link_similarity(cfg_value: float, min_similarity: float) -> float:
     """``link_similarity`` 0 means "a little stricter than the edge threshold"."""
     if cfg_value and cfg_value > 0:
         return float(cfg_value)
     return float(min(0.95, min_similarity + 0.10))
-
-
-def knn_device(clusterer: UnitClusterer) -> str:
-    return str(clusterer.opt("device"))

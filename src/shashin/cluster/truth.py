@@ -12,7 +12,7 @@ repository: they live in the work directory artefacts that ``evaluate`` writes.
 """
 from __future__ import annotations
 
-from collections import Counter, defaultdict
+from collections import Counter
 from dataclasses import dataclass, field
 
 from .. import paths as P
@@ -65,7 +65,8 @@ def folder_tiers(cfg, catalog) -> tuple[Tiers, TierContext]:
 
 
 def truth_sets(cfg, catalog, tiers: Tiers | None = None, ctx: TierContext | None = None,
-               min_images: int = MIN_TRUTH, include_parents: bool = True) -> Truth:
+               min_images: int = MIN_TRUTH, include_parents: bool = True,
+               split_days_gap: int | None = None) -> Truth:
     """Build the truth from user folders.
 
     Rules, in order:
@@ -81,9 +82,17 @@ def truth_sets(cfg, catalog, tiers: Tiers | None = None, ctx: TierContext | None
 
     Downloads (D) and collections (C) are reported as unlabelled, with their tier, so
     clustering can be checked on what it manages to pull into a labelled set.
+
+    ``split_days_gap`` adds a second, stricter reading: a folder whose photographs
+    fall into more than one capture-day group (days more than ``split_days_gap`` apart)
+    is split into one truth set per group, because by the project's definition one set
+    is one shoot. Images without a real capture time cannot be placed in a group and
+    become unlabelled (reason ``no-time``) in that mode.
     """
-    if tiers is None or ctx is None:
-        tiers, ctx = folder_tiers(cfg, catalog)
+    if tiers is None:
+        tiers = Tiers(cfg, ctx) if ctx is not None else folder_tiers(cfg, catalog)[0]
+    if ctx is None:
+        ctx = TierContext.load(cfg, catalog)
     by_folder: dict[str, int] = Counter(f.folder for f in catalog.images())
     multi = {P.key(d) for d in ctx.multi_set}
     folders = sorted(by_folder)
@@ -129,23 +138,78 @@ def truth_sets(cfg, catalog, tiers: Tiers | None = None, ctx: TierContext | None
             for r in rels:
                 out.label_of[r] = d
 
+    if split_days_gap is not None:
+        _split_days(out, int(split_days_gap), catalog)
+
     counts = Counter(out.unlabeled.values())
     out.meta = {
         "min_images": min_images,
         "include_parents": include_parents,
+        "split_days_gap": split_days_gap,
         "labelled_sets": len(out.sets),
         "labelled_images": len(out.label_of),
         "unlabelled_images": len(out.unlabeled),
         "unlabelled": dict(sorted(counts.items())),
         "multi_set_folders": len(ctx.multi_set),
     }
+    if catalog is not None:
+        out.meta.update(_day_spread(cfg, catalog, out))
     return out
 
 
-def load_truth(cfg, catalog, min_images: int = MIN_TRUTH,
-               include_parents: bool = True) -> Truth:
+def _day_spread(cfg, catalog, truth: Truth) -> dict:
+    """How many truth sets span several capture-day groups (a recall driver)."""
+    from .constraints import day_groups, day_ordinal, parse_taken
+    gap = int(getattr(getattr(cfg, "cluster", None), "max_day_gap", 2)) if cfg is not None else 2
+    multi = 0
+    for rels in truth.sets.values():
+        days = set()
+        for r in rels:
+            f = catalog.get(r)
+            d = day_ordinal(parse_taken(f.taken if f else ""))
+            if d >= 0:
+                days.add(d)
+        if len(set(day_groups(days, gap).values())) > 1:
+            multi += 1
+    return {"max_day_gap": gap, "multi_day_sets": multi}
+
+
+def _split_days(truth: Truth, gap: int, catalog) -> None:
+    """Split labelled folders by capture-day group (one set = one shoot)."""
+    from .constraints import day_groups, day_ordinal, parse_taken
+
+    sets: dict[str, list[str]] = {}
+    label_of: dict[str, str] = {}
+    unlabeled = dict(truth.unlabeled)
+    for label, rels in truth.sets.items():
+        day = {}
+        for r in rels:
+            f = catalog.get(r) if catalog is not None else None
+            day[r] = day_ordinal(parse_taken(f.taken if f else ""))
+        timed = {r: d for r, d in day.items() if d >= 0}
+        groups = day_groups(timed.values(), gap)
+        split = len(set(groups.values())) > 1
+        for r, d in day.items():
+            if d < 0:
+                if split:
+                    unlabeled[r] = "no-time"
+                else:
+                    label_of[r] = label
+                    sets.setdefault(label, []).append(r)
+            else:
+                hit = label if groups[d] == 0 else f"{label}#{groups[d]}"
+                label_of[r] = hit
+                sets.setdefault(hit, []).append(r)
+    truth.sets = {k: sorted(v) for k, v in sets.items()}
+    truth.label_of = label_of
+    truth.unlabeled = unlabeled
+
+
+def load_truth(cfg, catalog, min_images: int = MIN_TRUTH, include_parents: bool = True,
+               split_days_gap: int | None = None) -> Truth:
     """``truth_sets`` with the catalog's tier context (the usual entry point)."""
     from ..catalog import Catalog
     if catalog is None:
         catalog = Catalog.load(Catalog.default_path(cfg))
-    return truth_sets(cfg, catalog, min_images=min_images, include_parents=include_parents)
+    return truth_sets(cfg, catalog, min_images=min_images, include_parents=include_parents,
+                      split_days_gap=split_days_gap)

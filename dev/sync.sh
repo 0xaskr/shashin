@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# Mirror the Windows working copy into the WSL git checkout (one way, no .git).
-#   SRC  Windows working copy as seen from WSL   (default below)
-#   DST  WSL checkout                            (default ~/projects/shashin)
+# Mirror a working copy into the git checkout (one way, no .git).
+#   SHASHIN_WC    working copy, e.g. a Windows folder seen from WSL (/mnt/c/...)
+#   SHASHIN_REPO  git checkout (default ~/projects/shashin)
 set -euo pipefail
-SRC="${SRC:-/mnt/c/Users/mail/Documents/deepseek-harness/default-workspace/shashin-proj/}"
-DST="${DST:-$HOME/projects/shashin/}"
+SRC="${SHASHIN_WC:?set SHASHIN_WC to the working copy}"
+SRC="${SRC%/}/"
+DST="${SHASHIN_REPO:-$HOME/projects/shashin}"
+DST="${DST%/}/"
 mkdir -p "$DST"
 rsync -a --delete --checksum \
   --exclude '.git/' --exclude '__pycache__/' --exclude '.pytest_cache/' --exclude '*.egg-info/' \

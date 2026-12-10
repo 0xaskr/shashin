@@ -25,9 +25,9 @@ from collections import Counter
 from dataclasses import dataclass, field
 
 from .. import paths as P
-from .apply import (DEFAULT_LOG_NAME, _exists, _same_volume, abspath)
+from .apply import (DEFAULT_LOG_NAME, _exists, _inside_roots, _same_volume, abspath)
 from .model import LIB, QUAR
-from .simulate import wpath
+from .simulate import AREAS, valid_rel, wpath
 
 DEFAULT_LOG = DEFAULT_LOG_NAME
 
@@ -128,9 +128,10 @@ def _rec_key(rec: dict) -> tuple:
 
 
 def _already_undone(records: list[dict]) -> Counter:
+    """Ops a previous undo already reversed (or deliberately left in place)."""
     c: Counter = Counter()
     for rec in records:
-        if rec.get("status") != "undone":
+        if rec.get("status") not in ("undone", "kept"):
             continue
         orig = rec.get("undo_of")
         if isinstance(orig, dict) and orig:
@@ -147,6 +148,11 @@ def _readiness(cfg, entry: UndoEntry) -> tuple[str, str]:
         return "kept", "created folder is left in place (shashin never deletes)"
     if entry.op not in ("move", "rename"):
         return "unsafe", f"unknown recorded op {entry.op!r}"
+    if not valid_rel(entry.src) or not valid_rel(entry.dst):
+        return "unsafe", (f"unsafe path in the log: {entry.src_area}:{entry.src!r} -> "
+                          f"{entry.dst_area}:{entry.dst!r}")
+    if entry.src_area not in AREAS or entry.dst_area not in AREAS:
+        return "unsafe", f"bad area in the log: {entry.src_area} -> {entry.dst_area}"
     src_abs = abspath(cfg, entry.src_area, entry.src)
     dst_abs = abspath(cfg, entry.dst_area, entry.dst)
     if not _exists(dst_abs):
@@ -209,6 +215,9 @@ def undo(cfg, log_path: str | None = None, apply: bool = False) -> UndoResult:
         log_path = os.path.join(cfg.work, "plan", DEFAULT_LOG)
     abs_log = os.path.abspath(os.path.expanduser(log_path))
     result = UndoResult(dry_run=not apply, log_path=abs_log)
+    if _inside_roots(cfg, abs_log):
+        result.error = f"refusing an apply log inside the library or quarantine: {abs_log}"
+        return result
     if not os.path.isfile(abs_log):
         result.error = f"no apply log at {abs_log}"
         return result

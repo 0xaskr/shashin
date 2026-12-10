@@ -32,10 +32,12 @@ DEFAULT_SIDECARS = (".xmp",)
 DEFAULT_TMP_MARKER = ".shashin-tmp"
 DEFAULT_MAX_PATH = 240
 
-#: kinds allowed to move a file into quarantine (invariant 6)
+#: kinds allowed to move a file into quarantine (invariant 6). ``name-fix`` is
+#: included: a garbled name that decodes onto a byte-identical sibling must be
+#: quarantined instead of renamed, because renaming would collide with the sibling.
 QUARANTINE_KINDS = frozenset({
     "ad-quarantine", "dup-exact", "dup-video", "version-merge",
-    "archive-quarantine", "cleanup",
+    "archive-quarantine", "cleanup", "name-fix",
 })
 #: order decisions that mean "keep the current order"
 KEEP_ORDER = frozenset({"", "keep", "kept", "gated", "review", "untouched", "none", "n/a"})
@@ -168,14 +170,14 @@ class ReviewContext:
     folders the config says must not be touched. ``None`` means "not supplied".
     """
 
-    catalog=None
+    catalog: object | None = None
     plan: Plan = field(default_factory=Plan)
-    groups=None
+    groups: object | None = None
     tier: Callable[[str], str] | None = None
     units: list[dict] | None = None
     order: dict[str, str] | None = None
     exclude: list[str] | None = None
-    cfg=None
+    cfg: object | None = None
     kind_of: Callable[[str], str] | None = None
     series: list[list[str]] | None = None
     max_path: int | None = None
@@ -391,13 +393,18 @@ def _check_sidecars(ctx: ReviewContext, sim: SimResult | None) -> Check:
     if ctx.catalog is None or sim is None:
         return _na(c, "no catalog: cannot pair sidecars with media files")
     sidecars = [f for f in ctx.catalog if getattr(f, "kind", "") == "sidecar"]
+    # one pass over the catalog: (folder key, stem key) -> media files
+    media_index: dict[tuple[str, str], list] = {}
+    for m in ctx.catalog:
+        if getattr(m, "kind", "") == "sidecar":
+            continue
+        media_index.setdefault((P.key(getattr(m, "folder", "")), m.stem.casefold()),
+                               []).append(m)
     problems: list[str] = []
     shared = orphan = 0
     for sc in sidecars:
         folder = getattr(sc, "folder", P.parent(sc.rel))
-        media = [m for m in ctx.catalog.by_folder.get(folder, [])
-                 if getattr(m, "kind", "") != "sidecar"
-                 and getattr(m, "stem", "").casefold() == sc.stem.casefold()]
+        media = media_index.get((P.key(folder), sc.stem.casefold()), [])
         if not media:
             orphan += 1
             continue
@@ -476,7 +483,7 @@ def _check_quarantine(ctx: ReviewContext, sim: SimResult | None) -> Check:
     problems: list[str] = []
     ops = [(a, op) for a, op in ctx.plan.ops()
            if op.op != "mkdir" and op.dst_area == QUAR]
-    keeper_n = 0
+    keeper_n = self_checked = keeper_unresolved = 0
     for a, op in ops:
         if a.kind not in QUARANTINE_KINDS:
             problems.append(f"{a.id}: kind {a.kind!r} must not send files to quarantine")
@@ -485,21 +492,31 @@ def _check_quarantine(ctx: ReviewContext, sim: SimResult | None) -> Check:
         if not op.keeper:
             continue
         keeper_n += 1
-        if P.key(op.keeper) == P.key(op.src):
-            problems.append(f"{a.id}: {op.src} is its own keeper")
-            continue
         if sim is None:
-            continue
-        origin = sim.origin_at(LIB, op.keeper)
-        if origin is None:
+            continue                              # keeper identities are n/a without a tree
+        keeper_origin = sim.origin_at(LIB, op.keeper)
+        if keeper_origin is None:
             problems.append(f"{a.id}: keeper {op.keeper} is not in the library after the plan")
+            continue
+        # Compare *identities*, not paths: in a version replacement the worse copy at
+        # T/x.jpg is quarantined and the better version then moves into T/x.jpg, so the
+        # keeper path equals the quarantined path while being a different file.
+        prov = sim.op_origin(op)
+        if prov is None or prov[0] != LIB:
+            keeper_unresolved += 1                   # e.g. a directory quarantine
+            continue
+        self_checked += 1
+        if P.key(prov[1]) == P.key(keeper_origin):
+            problems.append(f"{a.id}: {op.src} is its own recorded keeper (same original file)")
     c.counts = {"quarantine_ops": len(ops), "with_keeper": keeper_n,
-                "kinds": sorted({a.kind for a, _ in ops})}
-    detail = "" if sim is not None else "keeper positions n/a (no catalog)"
-    if sim is None and not problems:
-        c.counts["keeper_check"] = "n/a"
-    return (_fail(c, f"{len(problems)} quarantine problems", problems)
-            if problems else _pass(c, detail))
+                "kinds": sorted({a.kind for a, _ in ops}),
+                "self_keeper_checked": self_checked if sim is not None else "n/a",
+                "keeper_unresolved": keeper_unresolved}
+    if problems:
+        return _fail(c, f"{len(problems)} quarantine problems", problems)
+    if sim is None and keeper_n:
+        return _na(c, "keeper identities need a catalog")
+    return _pass(c)
 
 
 def _check_direction(ctx: ReviewContext, sim: SimResult | None) -> Check:

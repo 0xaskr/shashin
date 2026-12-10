@@ -25,7 +25,7 @@ class HDBSCANClusterer(UnitClusterer):
         "min_samples": 0,                  # 0 = min_cluster
         "pca": 0,                          # 0 = no PCA; e.g. 64-128 to speed up
         "cluster_selection_epsilon": 0.0,  # merge nearby clusters below this distance
-        "max_points": 0,                   # 0 = no guard; else refuse bigger inputs
+        "max_points": 20000,               # 0 = no guard; else refuse bigger inputs
         "max_cluster_size": 0,             # 0 = unlimited
     }
 

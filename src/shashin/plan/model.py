@@ -16,7 +16,15 @@ batches were applied, so a dry run simulates them in order.
 Serialised as JSONL, one action per line:
   {"id": "...", "kind": "...", "batch": 9, "severity": "auto", "reason": "...",
    "folder": "...", "ops": [{"op": "move", "src": "a/b.jpg", "src_area": "lib",
-   "dst": "a/001_b.jpg", "dst_area": "lib", "role": "media", "keeper": null}]}
+   "dst": "a/001_b.jpg", "dst_area": "lib", "role": "media", "keeper": null,
+   "size": 123456, "why": null}]}
+
+``Plan.meta`` carries what the review needs besides the ops:
+
+  units        [{"folder", "mode", "target"}], mode in ``UNIT_MODES``
+  order        {folder: {"decision": "fix|keep|gated|review|...", "series": [[name, ...], ...]}}
+  new_folders  [rel, ...]   folders the plan creates (their names must be ASCII)
+  summary      every number the report quotes, recomputed from the plan
 """
 from __future__ import annotations
 
@@ -27,6 +35,22 @@ from dataclasses import asdict, dataclass, field
 from typing import Iterable, Iterator
 
 LIB, QUAR = "lib", "quar"
+
+# Why a file goes to quarantine (Op.why). Required on every op with dst_area == quar.
+WHY = frozenset({"version", "dup-exact", "dup-video", "ad", "archive", "cleanup", "name-dup"})
+
+# Unit modes in Plan.meta["units"]:
+#   target    the folder stays and receives files
+#   absorb    every media file leaves (invariant 8: nothing left behind)
+#   relocate  the whole folder moves elsewhere (invariant 8 applies to its old place)
+#   partial   some media leave, some stay (each such folder needs a review item)
+#   untouched nothing moves
+UNIT_MODES = ("target", "absorb", "relocate", "partial", "untouched")
+EMPTYING_MODES = frozenset({"absorb", "relocate"})
+
+# Kinds that may operate on directories (role "dir"): relocate moves a folder to a
+# new parent, name-fix renames one in place. Every other kind moves files only.
+DIR_OP_KINDS = frozenset({"relocate", "name-fix"})
 
 # kind -> batch number. Order matters: duplicates leave first, so later batches
 # see fewer files; renames inside a folder come before moves into it; name fixes
@@ -58,8 +82,11 @@ class Op:
     role: str = "media"           # media | sidecar | other | dir
     keeper: str | None = None     # for quarantined redundant copies: final rel path of the kept version
     tmp: bool = False             # temporary name inside a rename cycle
+    size: int | None = None       # expected size of src in bytes (files); apply refuses on mismatch
+    why: str | None = None        # reason for a quarantine op, one of WHY
 
     def validate_shape(self) -> None:
+        from ..paths import check_rel, parent
         if self.op not in ("move", "rename", "mkdir"):
             raise ValueError(f"unknown op {self.op!r}")
         if self.src_area not in (LIB, QUAR) or self.dst_area not in (LIB, QUAR):
@@ -68,8 +95,18 @@ class Op:
             raise ValueError("missing src")
         if not self.dst:
             raise ValueError("missing dst")
+        if self.op != "mkdir":
+            try:
+                check_rel(self.src, strict=False)
+            except ValueError as e:
+                raise ValueError(f"bad source path: {e}") from None
+        try:
+            check_rel(self.dst, strict=True)
+        except ValueError as e:
+            raise ValueError(f"bad destination path: {e}") from None
+        if self.why is not None and self.why not in WHY:
+            raise ValueError(f"unknown quarantine reason {self.why!r}")
         if self.op == "rename":
-            from ..paths import parent
             if self.src_area != self.dst_area or parent(self.src).casefold() != parent(self.dst).casefold():
                 raise ValueError("rename must stay in one folder and area")
 

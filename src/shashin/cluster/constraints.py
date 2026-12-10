@@ -38,8 +38,11 @@ FAKE_TIME_FILES = 10
 
 
 def cluster_opt(cfg, key: str, default):
-    """A ``[cluster]`` option, tolerating keys the core ``ClusterCfg`` does not define yet."""
-    return getattr(cfg.cluster, key, default) if cfg is not None else default
+    """A ``[cluster]`` option; unset (None) or unknown keys give the caller's default."""
+    if cfg is None:
+        return default
+    v = getattr(cfg.cluster, key, None)
+    return default if v is None else v
 
 
 # ----------------------------------------------------------------- time

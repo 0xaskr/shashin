@@ -32,6 +32,9 @@ def add_parser(sub) -> None:
                    help="fixed option override (repeatable)")
     p.add_argument("--truth-min", type=int, default=5,
                    help="minimum images for a folder to count as a true set (default 5)")
+    p.add_argument("--split-days", type=int, metavar="GAP", default=None,
+                   help="split a user folder into one truth set per capture-day group "
+                        "(days more than GAP apart); default: one folder = one set")
     p.add_argument("--no-parents", action="store_true",
                    help="do not label user folders whose only subfolders are downloads")
     p.add_argument("--raw-count", action="store_true",
@@ -104,8 +107,10 @@ def run(cfg, args) -> int:
         return 2
     cat = Catalog.load(Catalog.default_path(cfg))
     truth = load_truth(cfg, cat, min_images=args.truth_min,
-                       include_parents=not args.no_parents)
-    print(f"truth: {truth.summary()}")
+                       include_parents=not args.no_parents,
+                       split_days_gap=args.split_days)
+    mode = f", split by {args.split_days}-day groups" if args.split_days is not None else ""
+    print(f"truth: {truth.summary()}{mode}")
 
     groups: dict[str, str] = {}
     if not args.raw_count:
