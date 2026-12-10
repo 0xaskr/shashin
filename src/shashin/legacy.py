@@ -43,6 +43,50 @@ def _int(s) -> int:
         return 0
 
 
+def multi_set_dirs(cfg: Config, legacy_dir: str) -> set[str]:
+    """Folders the earlier structure analysis judged to hold several sets."""
+    out = set()
+    for r in _rows(os.path.join(legacy_dir, "out", "v2", "album_structure.csv")):
+        if (r.get("verdict") or "").startswith("multi-set"):
+            d = r["dir"]
+            rel = cfg.lib.to_rel(d) if (":" in d[:3] or d.startswith("/")) else d.replace("\\", "/")
+            if rel is not None:
+                out.add(rel)
+    return out
+
+
+def import_sscd_embeddings(cfg: Config, legacy_dir: str, name: str = "sscd-legacy") -> tuple[str, Counter]:
+    """Store the earlier SSCD run (out/clusters/sscd_*) as an EmbeddingSet.
+
+    Rows are re-keyed to library-relative paths; rows outside the library are dropped.
+    """
+    import numpy as np
+
+    from .embed.base import EmbeddingSet
+    pre = os.path.join(legacy_dir, "out", "clusters", "sscd")
+    v = np.load(pre + "_emb.npy")
+    ok = np.load(pre + "_ok.npy").astype(bool)
+    with open(pre + "_paths.txt", encoding="utf-8") as f:
+        ps = [ln.rstrip("\n") for ln in f]
+    stats: Counter = Counter()
+    keep, rels = [], []
+    for i, p in enumerate(ps):
+        r = cfg.lib.to_rel(p)
+        if r is None:
+            stats["outside_library"] += 1
+            continue
+        keep.append(i)
+        rels.append(r)
+    es = EmbeddingSet(v[keep].astype(np.float16), rels, ok[keep],
+                      {"backend": "sscd", "model": "sscd_disc_mixup", "dim": int(v.shape[1]),
+                       "source": "legacy out/clusters", "resize": 288})
+    out = EmbeddingSet.dir_for(cfg, name)
+    es.save(out)
+    stats["rows"] = len(rels)
+    stats["failed"] = int((~es.ok).sum())
+    return out, stats
+
+
 def import_legacy(cfg: Config, legacy_dir: str, cat: Catalog | None = None) -> tuple[Catalog, Counter]:
     """legacy_dir: the old workspace (holding inventory.csv and out/)."""
     cat = cat or scan(cfg)

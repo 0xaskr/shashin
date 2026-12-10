@@ -2,7 +2,7 @@
 
 U  user folder: named by the owner (``coser/角色_作品/服装``). Highest-priority target.
 D  download: named by the publisher (size/count tags, NO.xxx, "coser - set").
-C  collection: a dump of several sets (合集, Part 1, 336套, monthly subscriptions),
+C  collection: a dump of several sets (合集, Part 1, "N套", monthly subscriptions),
    or anything inside one. Collections are sources only, never targets.
 X  excluded by config (e.g. a folder of AI-generated images): never touched.
 
@@ -32,6 +32,17 @@ class TierContext:
     top_folders: set[str] = field(default_factory=set)       # first-level names (cosers)
     multi_set: set[str] = field(default_factory=set)         # folders known to hold several sets
     parents: set[str] = field(default_factory=set)           # folders with media-holding subfolders
+
+    @classmethod
+    def load(cls, cfg: Config, cat) -> "TierContext":
+        """Context from the catalog plus ``<workdir>/multi_set_dirs.txt`` when present."""
+        import os
+        ms: set[str] = set()
+        p = os.path.join(cfg.work, "multi_set_dirs.txt")
+        if os.path.exists(p):
+            with open(p, encoding="utf-8") as f:
+                ms = {P.rel(x) for x in f.read().splitlines() if x.strip()}
+        return cls.from_catalog(cat, ms)
 
     @classmethod
     def from_catalog(cls, cat, multi_set: set[str] | None = None) -> "TierContext":

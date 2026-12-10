@@ -95,6 +95,22 @@ class PhotoCfg:
 
 
 @dataclass
+class VideoCfg:
+    size_window: int = 64 * 1024     # candidate pairs: same container, sizes within this
+    frame_points: list[float] = field(default_factory=lambda: [0.1, 0.5, 0.9])
+    min_ssim: float = 0.85
+    max_phash: int = 10
+    duration_tol: float = 0.1        # seconds
+
+
+@dataclass
+class PlanCfg:
+    prefix_digits: int = 3           # minimum digits of NNN_ prefixes
+    tmp_marker: str = ".shashin-tmp"
+    log_name: str = "apply_log.jsonl"
+
+
+@dataclass
 class OrderCfg:
     gate_tau: float = 0.90
     gate_margin: float = 0.05
@@ -113,6 +129,7 @@ class Config:
     library: str = ""
     quarantine: str = ""
     workdir: str = "~/shashin-work"
+    legacy_dir: str = ""                                   # earlier scan workspace (inventory.csv, out/), optional
     exclude: list[str] = field(default_factory=list)       # relative folders never touched
     ad_patterns: list[str] = field(default_factory=list)   # file-name regexes of advert images
     media: MediaCfg = field(default_factory=MediaCfg)
@@ -120,6 +137,8 @@ class Config:
     embed: EmbedCfg = field(default_factory=EmbedCfg)
     cluster: ClusterCfg = field(default_factory=ClusterCfg)
     photos: PhotoCfg = field(default_factory=PhotoCfg)
+    video: VideoCfg = field(default_factory=VideoCfg)
+    plan: PlanCfg = field(default_factory=PlanCfg)
     order: OrderCfg = field(default_factory=OrderCfg)
     naming: NamingCfg = field(default_factory=NamingCfg)
     source: str = ""                 # file the config was read from
