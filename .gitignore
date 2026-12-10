@@ -1,0 +1,20 @@
+# local config names the library: never commit it
+shashin.toml
+!shashin.example.toml
+
+# derived data
+shashin-work/
+*.npy
+*.jsonl
+out/
+reports/
+
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.venv/
+.mypy_cache/
+.ruff_cache/

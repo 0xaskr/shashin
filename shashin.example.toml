@@ -1,0 +1,48 @@
+# Copy to ~/.config/shashin/shashin.toml (or ./shashin.toml, or set $SHASHIN_CONFIG)
+# and edit. Never commit your real config: it names your library.
+
+# Library root and quarantine root. Windows or POSIX form; under WSL a Windows path
+# like 'C:\Photos' is read as /mnt/c/Photos.
+library = 'C:\Users\me\Pictures\Library'
+quarantine = 'C:\Users\me\Pictures\Library_quarantine'
+
+# Derived data: catalog, embeddings, clusterings, plans, reports. Keep it outside
+# the library and outside the repository.
+workdir = "~/shashin-work"
+
+# Library-relative folders that are never read for clustering and never touched.
+exclude = ["SomeCoser/AI generated"]
+
+# File-name regexes of advert images to quarantine (e.g. QR codes with a timestamp).
+ad_patterns = ['^ewm_\d{10,}\.(jpg|png)$']
+
+[tiers]
+# Add publisher / coser specific markers here. All are case-insensitive regexes.
+# download_weak = '写真集|^\d{3}[\s\-_]|^\[|somecoser'
+# not_dump      = 'kancolle'
+
+[embed]
+backend = "dinov2"          # see `shashin embed --list`
+model = ""                  # empty = backend default
+device = "auto"
+dtype = "auto"
+batch = 64
+workers = 8
+# hf_endpoint = "https://hf-mirror.com"
+
+[cluster]
+knn = 30
+min_similarity = 0.60
+min_cluster = 3
+max_day_gap = 2
+
+[photos]
+sscd_model = "~/shashin-env/models/sscd_disc_mixup.torchscript.pt"
+candidate_cosine = 0.82
+detail_ratio = 0.80
+
+[order]
+gate_tau = 0.90
+
+[naming]
+max_path = 240
