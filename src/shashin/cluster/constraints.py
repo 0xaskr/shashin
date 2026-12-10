@@ -165,6 +165,21 @@ class Units:
     def __len__(self) -> int:
         return len(self.members)
 
+    def neighbours(self, k: int, device: str = "auto") -> tuple[np.ndarray, np.ndarray]:
+        """Cosine kNN of the unit vectors (cached; a smaller k reuses a larger run).
+
+        Padding entries are -1 / -inf (``shashin.index.knn``); callers skip them.
+        """
+        cache = self.meta.setdefault("_knn", {})
+        have = max((kk for kk in cache), default=0)
+        if have < k:
+            from ..index import knn
+            cache.clear()
+            cache[k] = knn(self.vectors, k, device=device)
+            have = k
+        idx, sim = cache[have]
+        return idx[:, :k], sim[:, :k]
+
     def same_folder(self, a: np.ndarray, b: np.ndarray) -> np.ndarray:
         """Per edge: do units a[i] and b[i] share a folder?"""
         same = self.folder[a] == self.folder[b]
@@ -296,9 +311,10 @@ def finalize(cfg, units: Units, labels: np.ndarray, catalog=None,
         for j in ms:
             assign[units.rels[j]] = int(lab[u])
             sc[units.rels[j]] = float(score[u]) if lab[u] >= 0 else 0.0
-    m = dict(meta or {})
+    m = {k: v for k, v in (meta or {}).items() if not str(k).startswith("_")}
     m.update({"clusters": k, "noise_units": int((~inside).sum()), "units": len(units),
-              "images": len(assign)})
+              "images": len(assign),
+              "noise_rate": round(float((~inside).sum()) / max(len(units), 1), 4)})
     cl = Clustering.from_assign(assign, catalog, sc, m)
     if k:
         coh = np.bincount(lab[inside], weights=cos[inside], minlength=k) / \

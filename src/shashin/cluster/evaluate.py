@@ -1,0 +1,395 @@
+"""Evaluation of a clustering against the owner's folders.
+
+The owner's user folders give the labels (``shashin.cluster.truth``); this module
+scores a ``Clustering`` on *labelled* images only. Downloads and collections are
+unlabelled, so they never count as mistakes; instead a separate view asks what a
+clustering managed to pull into labelled sets from the unlabelled mass.
+
+Metrics, all on the evaluated items (one item = one photograph group when
+``photo_groups`` is given, else one image):
+
+* B-cubed precision/recall/F1 (each item scores its own cluster and true set);
+* pairwise precision/recall over pairs of items;
+* ARI, NMI, homogeneity, completeness, V-measure (scikit-learn);
+* split budget: for every true set, how many clusters it takes to cover 90% of it;
+* purity of every predicted cluster;
+* the worst over-merges (one cluster holding several true sets) and splits (one true
+  set spread over several clusters);
+* the cross-folder view: of the clusters that hold both labelled (U) and unlabelled
+  (download/collection) images, how many unlabelled images were attached.
+
+Noise is treated as singleton clusters everywhere, so leaving images unclustered
+costs recall but never merges them into one giant "noise set".
+
+``evaluate`` is pure and returns a JSON-serialisable dict; ``write_reports`` writes it
+(plus CSV tables) under a directory, normally ``<workdir>/eval/<clustering name>/``,
+which is where the real folder names belong.
+"""
+from __future__ import annotations
+
+import csv
+import json
+import os
+from collections import Counter, defaultdict
+
+import numpy as np
+
+from .. import paths as P
+from .truth import Truth
+
+NOISE = -1
+TOP = 20            # rows kept in the worst-case tables
+SETS_IN_ROW = 8     # true sets spelled out per over-merge row
+
+
+# --------------------------------------------------------------- items
+def _items(clustering, truth: Truth, photo_groups: dict[str, str] | None = None):
+    """(representative rel, predicted cluster, true label) per evaluated item."""
+    label_of = truth.label_of
+    if not photo_groups:
+        return [(r, int(clustering.of(r)), label_of[r]) for r in sorted(label_of)]
+    groups: dict[str, list[str]] = defaultdict(list)
+    for r in sorted(label_of):
+        groups[photo_groups.get(r, "\0" + r)].append(r)
+    out = []
+    for rels in groups.values():
+        preds = [int(clustering.of(r)) for r in rels]
+        pred = next((p for p in preds if p >= 0), NOISE)
+        trues = Counter(label_of[r] for r in rels)
+        true = min(trues, key=lambda t: (-trues[t], t))
+        out.append((rels[0], pred, true))
+    out.sort(key=lambda it: it[0])
+    return out
+
+
+def _singleton(labels) -> np.ndarray:
+    """Label array where every noise item gets its own cluster id."""
+    labels = np.asarray(labels, np.int64).copy()
+    nxt = int(labels.max(initial=-1)) + 1
+    idx = np.nonzero(labels < 0)[0]
+    labels[idx] = np.arange(nxt, nxt + len(idx), dtype=np.int64)
+    return labels
+
+
+def _contingency(pred, true):
+    pc: Counter = Counter()
+    tc: Counter = Counter()
+    pair: Counter = Counter()
+    for p, t in zip(pred, true):
+        pc[p] += 1
+        tc[t] += 1
+        pair[(p, t)] += 1
+    return pc, tc, pair
+
+
+# --------------------------------------------------------------- metrics
+def b_cubed(pred, true) -> dict:
+    """B-cubed precision/recall/F1 over items (noise already made singletons)."""
+    n = len(pred)
+    if n == 0:
+        return {"precision": 0.0, "recall": 0.0, "f1": 0.0}
+    pc, tc, pair = _contingency(pred, true)
+    p = sum(v * v / pc[a] for (a, _), v in pair.items()) / n
+    r = sum(v * v / tc[b] for (_, b), v in pair.items()) / n
+    return {"precision": float(p), "recall": float(r),
+            "f1": float(0.0 if p + r == 0 else 2 * p * r / (p + r))}
+
+
+def pairwise(pred, true) -> dict:
+    """Pairwise precision/recall/F1 (a 0/0 denominator counts as 1)."""
+    pc, tc, pair = _contingency(pred, true)
+    pred_pairs = sum(c * (c - 1) // 2 for c in pc.values())
+    true_pairs = sum(c * (c - 1) // 2 for c in tc.values())
+    both = sum(c * (c - 1) // 2 for c in pair.values())
+    p = 1.0 if pred_pairs == 0 else both / pred_pairs
+    r = 1.0 if true_pairs == 0 else both / true_pairs
+    return {"precision": float(p), "recall": float(r),
+            "f1": float(0.0 if p + r == 0 else 2 * p * r / (p + r))}
+
+
+def sklearn_metrics(pred, true) -> dict:
+    """ARI, NMI, homogeneity, completeness, V-measure (scikit-learn, lazy import)."""
+    from sklearn.metrics import (adjusted_rand_score, homogeneity_completeness_v_measure,
+                                 normalized_mutual_info_score)
+    codes = {t: i for i, t in enumerate(sorted(set(true)))}
+    t = np.array([codes[x] for x in true], np.int64)
+    p = _singleton(pred)
+    h, c, v = homogeneity_completeness_v_measure(t, p)
+    return {"ari": float(adjusted_rand_score(t, p)),
+            "nmi": float(normalized_mutual_info_score(t, p)),
+            "homogeneity": float(h), "completeness": float(c), "v_measure": float(v)}
+
+
+def _set_split_rows(pred, true, min_coverage: float = 0.90):
+    """Per true set: how many clusters cover 90% of it, and where its items went."""
+    rows = []
+    by_true: dict[str, list[int]] = defaultdict(list)
+    for p, t in zip(pred, true):
+        by_true[t].append(int(p))
+    for t, ps in by_true.items():
+        cnt = Counter(ps)
+        noise = int(cnt.pop(NOISE, 0))
+        sizes = sorted(cnt.values(), reverse=True)
+        total = len(ps)
+        cum, k = 0, 0
+        for n in sizes:
+            cum += n
+            k += 1
+            if cum >= min_coverage * total:
+                break
+        reached = cum >= min_coverage * total
+        clusters = sorted(cnt.items(), key=lambda kv: (-kv[1], kv[0]))
+        rows.append({
+            "label": t, "items": total, "noise": noise,
+            "predicted_clusters": len(clusters),
+            "clusters_90": int(k) if reached else len(clusters),
+            "reaches_90": bool(reached),
+            "largest_share": round(sizes[0] / total, 4) if sizes else 0.0,
+            "top_clusters": [[int(c), int(n)] for c, n in clusters[:5]],
+        })
+    rows.sort(key=lambda r: (-r["clusters_90"], -r["noise"], r["label"]))
+    return rows
+
+
+def _purity_rows(pred, true):
+    rows = []
+    by_pred: dict[int, list[str]] = defaultdict(list)
+    for p, t in zip(pred, true):
+        if p >= 0:
+            by_pred[p].append(t)
+    for p, ts in by_pred.items():
+        cnt = Counter(ts)
+        top, n_top = min(cnt.items(), key=lambda kv: (-kv[1], kv[0]))
+        rows.append({"cluster": int(p), "items": len(ts), "purity": round(n_top / len(ts), 4),
+                     "dominant": top, "n_sets": len(cnt),
+                     "sets": dict(sorted(cnt.items(), key=lambda kv: (-kv[1], kv[0])))})
+    rows.sort(key=lambda r: (r["purity"], -r["items"], r["cluster"]))
+    return rows
+
+
+def _cross_folder(clustering, truth: Truth) -> dict:
+    """What labelled clusters pulled in from download and collection folders."""
+    labelled: Counter = Counter()       # cluster -> labelled images
+    per_cluster_set: dict[int, Counter] = defaultdict(Counter)  # cluster -> true set counts
+    for r, lab in truth.label_of.items():
+        p = int(clustering.of(r))
+        if p >= 0:
+            labelled[p] += 1
+            per_cluster_set[p][lab] += 1
+    unl: dict[str, Counter] = {"download": Counter(), "collection": Counter()}
+    totals: Counter = Counter()
+    for r, why in truth.unlabeled.items():
+        if why not in unl:
+            continue
+        totals[why] += 1
+        p = int(clustering.of(r))
+        if p >= 0:
+            unl[why][p] += 1
+    attached = {tier: sum(c.values()) for tier, c in unl.items()}
+    clusters = set(labelled) & (set(unl["download"]) | set(unl["collection"]))
+    dominant: dict[int, str] = {
+        c: (min(per_cluster_set[c].items(), key=lambda kv: (-kv[1], kv[0]))[0]
+            if per_cluster_set.get(c) else "")
+        for c in clusters}
+    rows = []
+    for c in clusters:
+        n_unl = unl["download"][c] + unl["collection"][c]
+        lab = labelled[c]
+        rows.append({"cluster": int(c), "labelled_images": int(lab),
+                     "download_attached": int(unl["download"][c]),
+                     "collection_attached": int(unl["collection"][c]),
+                     "unlabeled_attached": int(n_unl),
+                     "unlabeled_per_labelled": round(n_unl / lab, 3) if lab else 0.0,
+                     "dominant_set": dominant[c]})
+    rows.sort(key=lambda r: (-r["unlabeled_attached"], -r["labelled_images"], r["cluster"]))
+    return {
+        "unlabeled_totals": {k: int(v) for k, v in sorted(totals.items())},
+        "unlabeled_clustered": {k: int(v) for k, v in sorted(attached.items())},
+        "unlabeled_clustered_share": {k: round(attached[k] / totals[k], 4) if totals[k] else 0.0
+                                      for k in totals},
+        "clusters_mixing": len(clusters),
+        "unlabeled_attached_to_labelled": int(sum(r["unlabeled_attached"] for r in rows)),
+        "rows": rows,
+    }
+
+
+# --------------------------------------------------------------- evaluate
+def evaluate(clustering, truth: Truth, catalog=None,
+             photo_groups: dict[str, str] | None = None) -> dict:
+    """Score ``clustering`` against ``truth`` on labelled images/items only."""
+    items = _items(clustering, truth, photo_groups)
+    pd = np.array([p for _, p, _ in items], np.int64)
+    td = [t for _, _, t in items]
+    n = len(items)
+
+    pred_clustered = int((pd >= 0).sum())
+    noise_items = n - pred_clustered
+    noise_img = sum(1 for r in truth.label_of if int(clustering.of(r)) < 0)
+    n_labelled_img = len(truth.label_of)
+
+    result: dict = {
+        "items": n,
+        "labelled_images": n_labelled_img,
+        "photo_groups_counted_once": bool(photo_groups),
+        "metrics": {},
+        "noise": {
+            "labelled_images_noise": int(noise_img),
+            "labelled_image_noise_rate": round(noise_img / n_labelled_img, 4) if n_labelled_img else 0.0,
+            "item_noise": int(noise_items),
+            "item_noise_rate": round(noise_items / n, 4) if n else 0.0,
+        },
+        "coverage": {
+            "items_clustered": pred_clustered,
+            "items_clustered_share": round(pred_clustered / n, 4) if n else 0.0,
+            "truth_sets": len(truth.sets),
+            "truth_sets_represented": 0,
+            "images_input": len(clustering.assign),
+        },
+        "clusters": {},
+        "purity": {},
+        "over_merges": [],
+        "splits": [],
+        "split_budget": {},
+        "truth_sets": [],
+        "cross_folder": {},
+        "clustering_meta": dict(clustering.meta),
+    }
+    if n == 0:
+        result["warning"] = "no labelled images"
+        return result
+
+    result["metrics"].update(b_cubed(pd, td))
+    result["metrics"].update({"pairwise_" + k: v for k, v in pairwise(pd, td).items()})
+    result["metrics"].update(sklearn_metrics(pd, td))
+
+    # clusters (all images, labelled or not)
+    sizes = np.array([len(c.members) for c in clustering.clusters], np.int64)
+    result["clusters"] = {
+        "total": int(len(sizes)),
+        "with_labelled_items": int(len(set(pd[pd >= 0].tolist()))),
+        "size_mean": round(float(sizes.mean()), 2) if len(sizes) else 0.0,
+        "size_median": float(np.median(sizes)) if len(sizes) else 0.0,
+        "size_max": int(sizes.max()) if len(sizes) else 0,
+        "size_p90": float(np.percentile(sizes, 90)) if len(sizes) else 0.0,
+    }
+
+    # split budget per true set
+    split_rows = _set_split_rows(pd, td)
+    result["truth_sets"] = split_rows
+    result["coverage"]["truth_sets_represented"] = sum(
+        1 for r in split_rows if r["predicted_clusters"] > 0 and r["items"] > r["noise"])
+    reach = [r["clusters_90"] for r in split_rows]
+    result["split_budget"] = {
+        "mean_clusters_90": round(float(np.mean(reach)), 3) if reach else 0.0,
+        "median_clusters_90": float(np.median(reach)) if reach else 0.0,
+        "sets_covered_by_one": int(sum(1 for r in reach if r == 1)),
+        "sets_with_noise": int(sum(1 for r in split_rows if r["noise"] > 0)),
+        "sets_reaching_90": int(sum(1 for r in split_rows if r["reaches_90"])),
+    }
+    result["splits"] = split_rows[:TOP]
+
+    # purity of predicted clusters
+    purity_rows = _purity_rows(pd, td)
+    if purity_rows:
+        tot = sum(r["items"] for r in purity_rows)
+        good = sum(r["purity"] * r["items"] for r in purity_rows)
+        vals = sorted(r["purity"] for r in purity_rows)
+        result["purity"] = {
+            "mean": round(float(good / tot), 4),
+            "median": float(np.median(vals)),
+            "clusters": len(purity_rows),
+            "clusters_pure": int(sum(1 for r in purity_rows if r["purity"] >= 0.99)),
+            "clusters_mixed": int(sum(1 for r in purity_rows if r["n_sets"] > 1)),
+            "rows": purity_rows,
+        }
+
+    # over-merges: predicted clusters that mix several true sets
+    over = []
+    for row in purity_rows:
+        if row["n_sets"] < 2:
+            continue
+        sets = list(row["sets"].items())[:SETS_IN_ROW]
+        over.append({"cluster": row["cluster"], "items": row["items"],
+                     "labelled_items": row["items"], "purity": row["purity"],
+                     "n_truth_sets": row["n_sets"],
+                     "dominant_set": row["dominant"],
+                     "sets": {k: int(v) for k, v in sets}})
+    over.sort(key=lambda r: (-(r["items"] - int(next(iter(r["sets"].values())))), -r["items"], r["cluster"]))
+    result["over_merges"] = over[:TOP]
+
+    result["cross_folder"] = _cross_folder(clustering, truth)
+    return result
+
+
+# --------------------------------------------------------------- reports
+def _write_csv(path: str, rows: list[dict], columns: list[str]) -> None:
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=columns, extrasaction="ignore")
+        w.writeheader()
+        for r in rows:
+            w.writerow(r)
+
+
+def _json_cell(v) -> str:
+    return json.dumps(v, ensure_ascii=False)
+
+
+def write_reports(result: dict, folder: str) -> list[str]:
+    """Write ``result`` as JSON plus CSV tables; returns the files written."""
+    os.makedirs(folder, exist_ok=True)
+    files = []
+    mp = os.path.join(folder, "metrics.json")
+    with open(mp, "w", encoding="utf-8") as f:
+        json.dump(result, f, ensure_ascii=False, indent=1)
+    files.append(mp)
+
+    sp = os.path.join(folder, "truth_sets.csv")
+    _write_csv(sp, [{**r, "top_clusters": _json_cell(r["top_clusters"])}
+                    for r in result.get("truth_sets", [])],
+               ["label", "items", "noise", "predicted_clusters", "clusters_90",
+                "reaches_90", "largest_share", "top_clusters"])
+    files.append(sp)
+
+    op = os.path.join(folder, "over_merge.csv")
+    _write_csv(op, [{**r, "sets": _json_cell(r["sets"])} for r in result.get("over_merges", [])],
+               ["cluster", "items", "purity", "n_truth_sets", "dominant_set", "sets"])
+    files.append(op)
+
+    pp = os.path.join(folder, "cluster_purity.csv")
+    _write_csv(pp, [{**r, "sets": _json_cell(r["sets"])} for r in result.get("purity", {}).get("rows", [])],
+               ["cluster", "items", "purity", "dominant", "n_sets", "sets"])
+    files.append(pp)
+
+    cp = os.path.join(folder, "cross_folder.csv")
+    _write_csv(cp, result.get("cross_folder", {}).get("rows", []),
+               ["cluster", "labelled_images", "download_attached", "collection_attached",
+                "unlabeled_attached", "unlabeled_per_labelled", "dominant_set"])
+    files.append(cp)
+
+    tpath = os.path.join(folder, "summary.txt")
+    with open(tpath, "w", encoding="utf-8") as f:
+        f.write(summary_text(result))
+    files.append(tpath)
+    return files
+
+
+def summary_text(result: dict) -> str:
+    """A short human-readable report (real folder names appear in the work dir only)."""
+    m = result.get("metrics", {})
+    lines = [
+        f"items {result.get('items', 0)}  labelled images {result.get('labelled_images', 0)}",
+        f"B-cubed P {m.get('precision', 0):.4f}  R {m.get('recall', 0):.4f}  F1 {m.get('f1', 0):.4f}",
+        f"pairwise P {m.get('pairwise_precision', 0):.4f}  R {m.get('pairwise_recall', 0):.4f}  "
+        f"F1 {m.get('pairwise_f1', 0):.4f}",
+        f"ARI {m.get('ari', 0):.4f}  NMI {m.get('nmi', 0):.4f}  "
+        f"hom {m.get('homogeneity', 0):.4f}  comp {m.get('completeness', 0):.4f}",
+        f"noise rate {result.get('noise', {}).get('item_noise_rate', 0):.4f}  "
+        f"clusters {result.get('clusters', {}).get('total', 0)}  "
+        f"max size {result.get('clusters', {}).get('size_max', 0)}",
+        f"purity mean {result.get('purity', {}).get('mean', 0):.4f}  "
+        f"split budget mean {result.get('split_budget', {}).get('mean_clusters_90', 0):.2f}",
+        f"cross-folder: {result.get('cross_folder', {}).get('clusters_mixing', 0)} clusters mix "
+        f"labelled and unlabelled; "
+        f"{result.get('cross_folder', {}).get('unlabeled_attached_to_labelled', 0)} unlabelled attached",
+    ]
+    return "\n".join(lines) + "\n"
