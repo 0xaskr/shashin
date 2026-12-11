@@ -82,7 +82,9 @@ def test_plan_command_writes_every_output(tmp_path, capsys):
     # the saved order table makes `shashin review` reproduce the same verdicts
     with open(os.path.join(plan_dir, "order.csv"), newline="", encoding="utf-8") as fh:
         order = {row["folder"]: row["decision"] for row in csv.DictReader(fh)}
-    assert plan.meta["order"] == order
+    saved_order = {f: (v["decision"] if isinstance(v, dict) else v)
+                   for f, v in plan.meta["order"].items()}
+    assert saved_order == order
 
 
 def test_plan_command_reports_missing_clustering(tmp_path, capsys):

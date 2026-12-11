@@ -10,10 +10,11 @@ from shashin.plan.review import review
 from shashin.plan.simulate import simulate
 
 
-def _decide_setup(tmp_path, rows, groups=None, clusters=None, exclude=(), label=None):
+def _decide_setup(tmp_path, rows, groups=None, clusters=None, exclude=(), label=None,
+                  multi_set=()):
     cfg = make_cfg(tmp_path, exclude=exclude)
     cat = make_cat(cfg, rows)
-    tiers = make_tiers(cfg, cat)
+    tiers = make_tiers(cfg, cat, multi_set=multi_set)
     pg = make_groups(groups or {})
     dec = decide(cat, tiers, pg, clusters or {}, label=label)
     return cfg, cat, tiers, pg, dec, make_clusters(clusters or {}, cat)
@@ -234,7 +235,7 @@ def test_videos_of_a_mixed_download_are_split_by_capture_day(tmp_path):
         1: ["CoserA/CharB_Work/b1.jpg", "CoserA/CharB_Work/b2.jpg",
             "CoserA/CharB_Work/b3.jpg", DL + "/mix3.jpg", DL + "/mix4.jpg"],
     }
-    setup = _decide_setup(tmp_path, rows, clusters=clusters)
+    setup = _decide_setup(tmp_path, rows, clusters=clusters, multi_set=(DL,))
     plan = _build(setup)
     sim = simulate(plan, setup[1])
     assert not sim.refused

@@ -59,6 +59,16 @@ KEEP_ANALYZE = frozenset({"review", "gated", "ambiguous"})
 _RESERVED = ({"CON", "PRN", "AUX", "NUL"}
              | {f"COM{i}" for i in range(1, 10)}
              | {f"LPT{i}" for i in range(1, 10)})
+#: one of ``plan.model.WHY`` per action kind, recorded on every quarantine op
+QUAR_WHY = {
+    "ad-quarantine": "ad",
+    "dup-exact": "dup-exact",
+    "dup-video": "dup-video",
+    "version-merge": "version",
+    "archive-quarantine": "archive",
+    "cleanup": "cleanup",
+    "name-fix": "name-dup",
+}
 
 
 # --------------------------------------------------------------------------- small types
@@ -72,7 +82,8 @@ class _Move:
     dst_area: str = LIB
     role: str = "media"
     keeper_src: str | None = None       # source rel of the kept version (resolved later)
-    why: str = ""
+    no_sidecar: bool = False            # the sidecar is handled by an explicit move
+    qwhy: str = ""                      # quarantine reason override (one of model.WHY)
 
 
 @dataclass
@@ -115,6 +126,7 @@ class _TargetPlan:
     analyze: str = ""                 # order.analyze decision, when it ran
     order_names: list[str] = field(default_factory=list)
     blocks: list[list[_Member]] = field(default_factory=list)
+    videos: list[str] = field(default_factory=list)   # videos following the set (names kept)
     label: str = ""
     mode: str = "user"
 
@@ -264,6 +276,7 @@ class _Builder:
         self.order_decisions: dict[str, str] = {}    # folder -> renumber | keep
         self.analyze_decisions: dict[str, str] = {}  # folder -> analyze verdict
         self.series: list[list[str]] = []
+        self.series_by_folder: dict[str, list[list[str]]] = defaultdict(list)
         self.target_plans: list[_TargetPlan] = []
         self.target_keys: set[str] = set()
         self.locations: dict[str, str] = {}      # extra created folder key -> rel
@@ -416,9 +429,10 @@ class _Builder:
     def _same_folder(self, a: str, b: str) -> bool:
         return P.key(P.parent(a)) == P.key(P.parent(b))
 
-    def _quarantine(self, rel: str, keeper_src: str | None) -> _Move:
+    def _quarantine(self, rel: str, keeper_src: str | None,
+                    no_sidecar: bool = False) -> _Move:
         return _Move(src=P.rel(rel), dst=P.rel(rel), src_area=LIB, dst_area=QUAR,
-                     role="media", keeper_src=keeper_src)
+                     role="media", keeper_src=keeper_src, no_sidecar=no_sidecar)
 
     # ------------------------------------------------------------------ order
     def _run_analyze(self, names: list[str], meta: dict[str, dict]):
@@ -536,7 +550,8 @@ class _Builder:
         self.dup_folders = duplicate_folder_fixes(cat, self.names)
         self.dup_keeper_by_key = {P.key(f): k for f, k in self.dup_folders.items()}
         for d in list(decisions.sets) + list(decisions.loose):
-            for r in list(d.bring) + list(d.replace) + list(d.redundant):
+            for r in (list(d.bring) + list(d.bring_media) + list(d.replace)
+                      + list(d.redundant)):
                 self.departing.add(P.rel(r))
         if self.decisions.review:
             self.review.extend(dict(r) for r in self.decisions.review)
@@ -610,8 +625,16 @@ class _Builder:
                 it = self._intent(
                     "version-merge", P.parent(replaced_rel),
                     f"better version replaces {P.name(replaced_rel)}; kept {P.name(better)}")
+                replaced_sc = self.cat.sidecar_of(replaced_rel)
+                better_sc = self.cat.sidecar_of(better)
+                # The review pairs every sidecar with its catalog stem, so both
+                # sidecars must follow their own media: the replaced copy's sidecar
+                # goes to quarantine with it and the incoming one travels to the
+                # target. (Keeping the owner's .xmp at the target stem would make
+                # the incoming one an orphan the review flags; its labels survive in
+                # the quarantine.)
                 it.moves.append(self._quarantine(replaced_rel, better))
-                it.moves.append(_Move(src=better, dst=dst, why="replacement"))
+                it.moves.append(_Move(src=better, dst=dst))
                 self.file_after[better] = dst
 
     # ------------------------------------------------------------ 3 video dups
@@ -763,21 +786,19 @@ class _Builder:
         self._set_videos()
 
     def _target_folder(self, sd) -> tuple[str, str, str]:
-        """(folder used by move ops, final folder, label) for one set decision."""
+        """(folder used by move ops, final folder, label) for one set decision.
+
+        ``decide`` already sanitised a ``new`` label into a unique ASCII folder and
+        records it in ``decisions.new_folders``; the builder uses it as it is.
+        """
         target = P.rel(sd.target)
         target = self.dup_keeper_by_key.get(P.key(target), target)
         label = sd.label or P.name(target)
-        if (sd.target_mode or "").lower() != "new":
-            self.locations.setdefault(P.key(target), target)
-            return target, target, label
-        coser = P.parent(target)
-        ascii_label = self._ascii_folder(label or P.name(target))
-        folder = P.join(coser, ascii_label)
-        existing = self.folder_by_key.get(P.key(folder)) or self.locations.get(P.key(folder))
+        existing = self.folder_by_key.get(P.key(target)) or self.locations.get(P.key(target))
         if existing is not None:
             return existing, existing, label
-        self.locations[P.key(folder)] = folder
-        return folder, folder, label
+        self.locations[P.key(target)] = target
+        return target, target, label
 
     def _target_plan(self, rows: list, folder_pre: str, final_folder: str,
                      label: str) -> _TargetPlan | None:
@@ -826,6 +847,20 @@ class _Builder:
                     cur = self.file_after.get(keep, keep)
                     add_member(_Member(src=keep, order_name=P.name(cur), in_target=True,
                                        why="already in the target"))
+            # B1: a folder that follows its set brings leftover images and videos
+            for rel, why in sorted(sd.bring_media.items()):
+                rel = P.rel(rel)
+                f = self.cat.get(rel)
+                if f is None or rel in seen:
+                    continue
+                if f.kind == "image":
+                    if not self._staying(rel):
+                        continue
+                    cur = self.file_after.get(rel, rel)
+                    add_member(_Member(src=rel, order_name=P.name(cur), in_target=False,
+                                       why=why))
+                elif f.kind == "video":
+                    plan.videos.append(rel)
 
         # a loose photograph may replace a copy that lives in this same folder; its
         # better version arrives before the merge, so it is renumbered here too
@@ -845,7 +880,7 @@ class _Builder:
             add_member(_Member(src=f.rel, order_name=P.name(cur), in_target=True,
                                why="staying in the target folder"))
         plan.members = members
-        if not members:
+        if not members and not plan.videos:
             return plan
 
         ordered, decision, verdict = self._order_members(members, folder_pre)
@@ -865,7 +900,11 @@ class _Builder:
         if decision == "renumber" and verdict not in KEEP_ANALYZE:
             blocks = self._blocks(ordered)
             if len(blocks) > 1 or (blocks and len(blocks[0]) >= 2):
-                self.series.extend([m.src for m in b] for b in blocks if len(b) >= 2)
+                for b in blocks:
+                    if len(b) >= 2:
+                        rels = [m.src for m in b]
+                        self.series.append(rels)
+                        self.series_by_folder[folder_pre].append(rels)
         return plan
 
     @staticmethod
@@ -908,13 +947,28 @@ class _Builder:
                 continue
             # a replacement was already moved into the target name by batch 4
             cur = self.file_after.get(m.src, m.src)
-            if cur == m.src and not self._claim(m.src, kind):
-                continue
+            if cur == m.src:
+                self._claim(m.src, kind)      # best effort; the move must not be skipped
             if P.rel(cur) == dst:
                 continue
             it.moves.append(_Move(src=cur, dst=dst, role="media"))
             self.file_after[m.src] = dst
-
+        # videos that follow their set keep their names; a name that is already taken
+        # in the target is a genuine collision (dropped, reported, action confirm)
+        for rel in sorted(plan.videos):
+            rel = P.rel(rel)
+            if P.key(P.parent(rel)) == P.key(plan.folder):
+                continue
+            if not self._claim(rel, kind):
+                continue
+            dst = P.join(plan.folder, P.name(rel))
+            if self._too_long(dst):
+                self._flag("path-too-long", rel, f"video destination too long: {dst}",
+                           "left in place")
+                self._claim(rel, "video-stays")
+                continue
+            it.moves.append(_Move(src=rel, dst=dst))
+            self.file_after[rel] = dst
     def _set_videos(self) -> None:
         """Attribute the videos of each source folder to the set it belongs to.
 
@@ -1071,6 +1125,7 @@ class _Builder:
                                 rels = [r for r in rels if r]
                                 if len(rels) >= 2:
                                     self.series.append(rels)
+                                    self.series_by_folder[folder].append(rels)
             elif verdict in ("review", "gated", "ambiguous"):
                 self.order_decisions[folder] = "keep" if verdict != "ambiguous" else "review"
 
@@ -1113,6 +1168,22 @@ class _Builder:
                         continue                    # sidecar of a media file that stays
                 self._add("cleanup", folder, self._quarantine(f.rel, None),
                           "non-media leftover of an absorbed folder")
+        # leftovers decide already collected (also contained in absorbed subfolders)
+        for rel in sorted(getattr(self.decisions, "cleanup", ()) or ()):
+            rel = P.rel(rel)
+            f = self.cat.get(rel)
+            if f is None or self._excluded(rel) or f.kind in ("image", "video"):
+                continue
+            if rel in self.used:
+                continue
+            if f.kind == "sidecar":
+                stem = f.stem.casefold()
+                if any(m.kind in ("image", "video") and m.stem.casefold() == stem
+                       and m.rel not in self.used
+                       for m in self.cat.by_folder.get(f.folder, [])):
+                    continue                    # sidecar of a media file that stays
+            self._add("cleanup", f.folder, self._quarantine(rel, None),
+                      "non-media leftover of an absorbed folder")
 
     # ---------------------------------------------------------------- 13 names
     def _plan_name_fix(self) -> None:
@@ -1297,10 +1368,13 @@ class _Builder:
                 continue
             groups: list[list[Op]] = []
             for mv in intent.moves:
-                base = self._op_for(mv)
+                base = self._op_for(mv, intent.kind)
                 if base is None:
                     continue
-                pair = self._attach_sidecars(base, sidecar_exts)
+                if mv.no_sidecar:
+                    pair = [base]
+                else:
+                    pair = self._attach_sidecars(base, sidecar_exts, intent.kind)
                 groups.append(pair)
             groups = self._dedupe(groups)
             dropped, problems = self._conflicts(groups)
@@ -1321,6 +1395,9 @@ class _Builder:
                 continue
             applied: list[Op] = []
             for op in ordered:
+                op = self._with_extra(op, intent.kind)   # order_moves rebuilds the ops
+                if op.dst_area == QUAR and op.why is None:
+                    op.why = QUAR_WHY.get(intent.kind, "cleanup")
                 ok, reason = self.state.apply(op)
                 if not ok:
                     self._flag("simulation-refused", intent.folder,
@@ -1345,14 +1422,18 @@ class _Builder:
                        str(prob.get("advice", "")))
         return actions
 
-    def _attach_sidecars(self, op: Op, sidecar_exts) -> list[Op]:
+    def _attach_sidecars(self, op: Op, sidecar_exts, kind: str = "") -> list[Op]:
         """The op plus its ``X.xmp``. The catalog knows the original sidecar; for a
         media file an earlier batch already moved, the simulated tree knows where the
         sidecar is now. A sidecar shared by several media files is only moved when
         all but one of those media files has already left."""
         pair = with_sidecar(self.cat, op, problems=self._sidecar_problems,
                             sidecar_exts=sidecar_exts)
-        if len(pair) > 1 or op.op == "mkdir" or op.role in ("dir", "sidecar") \
+        if len(pair) > 1:
+            for i, extra in enumerate(pair[1:], 1):
+                pair[i] = self._with_extra(extra, kind)
+            return pair
+        if op.op == "mkdir" or op.role in ("dir", "sidecar") \
                 or op.src_area != LIB:
             return pair
         target = None
@@ -1377,32 +1458,48 @@ class _Builder:
         dst_sc = P.join(P.parent(op.dst), P.stem(op.dst) + P.suffix(target.rel))
         if op.dst_area == LIB and P.rel(dst_sc) == P.rel(target.rel):
             return pair
-        kind = "rename" if (op.dst_area == LIB
-                            and P.key(P.parent(dst_sc)) == P.key(P.parent(target.rel))) \
+        op_kind = "rename" if (op.dst_area == LIB
+                               and P.key(P.parent(dst_sc)) == P.key(P.parent(target.rel))) \
             else "move"
-        return pair + [Op(kind, target.rel, dst_sc, src_area=LIB,
-                          dst_area=op.dst_area, role="sidecar")]
+        side = Op(op_kind, target.rel, dst_sc, src_area=LIB,
+                  dst_area=op.dst_area, role="sidecar")
+        return pair + [self._with_extra(side, kind)]
 
-    def _op_for(self, mv: _Move) -> Op | None:
+    def _with_extra(self, op: Op, kind: str) -> Op:
+        """Fill the model's expected size and quarantine reason on a file op."""
+        f = self.cat.get(op.src) if op.src_area == LIB else None
+        if f is not None and op.role != "dir":
+            op.size = int(f.size or 0)
+        if op.dst_area == QUAR:
+            op.why = QUAR_WHY.get(kind, op.why or "cleanup")
+        return op
+
+    def _op_for(self, mv: _Move, kind: str = "") -> Op | None:
         src, dst = P.rel(mv.src), P.rel(mv.dst)
         if not src or not dst:
             return None
-        if mv.role == "dir" or (src in self._dir_set() ):
-            kind = "rename" if (mv.src_area == mv.dst_area
-                                and P.key(P.parent(src)) == P.key(P.parent(dst))) else "move"
-            return Op(kind, src, dst, src_area=mv.src_area, dst_area=mv.dst_area,
-                      role="dir", keeper=mv.keeper_src)
+        if mv.role == "dir" or (src in self._dir_set()):
+            op_kind = "rename" if (mv.src_area == mv.dst_area
+                                   and P.key(P.parent(src)) == P.key(P.parent(dst))) else "move"
+            op = Op(op_kind, src, dst, src_area=mv.src_area, dst_area=mv.dst_area,
+                    role="dir", keeper=mv.keeper_src)
+            if mv.dst_area == QUAR:
+                op.why = mv.qwhy or QUAR_WHY.get(kind, "cleanup")
+            return op
         if mv.src_area == mv.dst_area and P.key(P.parent(src)) == P.key(P.parent(dst)):
-            kind = "rename"
+            op_kind = "rename"
         else:
-            kind = "move"
+            op_kind = "move"
         role = mv.role
         if role == "media":
             f = self.cat.get(src)
             if f is not None and f.kind == "sidecar":
                 role = "sidecar"
-        return Op(kind, src, dst, src_area=mv.src_area, dst_area=mv.dst_area,
-                  role=role, keeper=mv.keeper_src)
+        op = Op(op_kind, src, dst, src_area=mv.src_area, dst_area=mv.dst_area,
+                role=role, keeper=mv.keeper_src)
+        if mv.qwhy:
+            op.why = mv.qwhy
+        return self._with_extra(op, kind)
 
     def _dir_set(self) -> set[str]:
         if not hasattr(self, "_dirs"):
@@ -1431,6 +1528,12 @@ class _Builder:
             for op in g:
                 if op.op == "mkdir":
                     continue
+                try:
+                    op.validate_shape()
+                except ValueError as exc:
+                    problems.append(("invalid-op", op.src, str(exc)))
+                    dropped.add(gi)
+                    break
                 if op.src_area == op.dst_area and P.key(op.src) == P.key(op.dst):
                     continue
                 if self._excluded(op.src) or self._excluded(op.dst):
@@ -1473,17 +1576,24 @@ class _Builder:
         self._self_heal(plan)
         sim = simulate(plan, self.cat)
         self._resolve_keepers(plan, sim)
-        units = self._units(sim)
+        new_folders = sorted(e.rel for e in sim.state.entries.values()
+                             if e.is_dir and e.area == LIB and e.origin is None)
+        units = self._units(sim, new_folders)
         empty_folders = self._empty_folders(sim)
-        summary = self._summary(plan, sim, units, empty_folders)
+        summary = self._summary(plan, sim, units, empty_folders, new_folders)
         review = [ReviewItem(**r) for r in self._merged_review()]
         plan.review = review
+        order = {}
+        for folder, decision in sorted(self.order_decisions.items()):
+            order[folder] = {"decision": decision,
+                             "series": self.series_by_folder.get(folder, [])}
         plan.meta = {
             "summary": summary,
             "units": units,
-            "order": dict(sorted(self.order_decisions.items())),
-            "order_decision": dict(sorted(self.analyze_decisions.items())),
+            "order": order,
             "series": self.series,
+            "order_decision": dict(sorted(self.analyze_decisions.items())),
+            "new_folders": new_folders,
             "empty_folders": empty_folders[:50],
             "notes": self.notes,
         }
@@ -1534,36 +1644,48 @@ class _Builder:
             out.append(item)
         return out
 
-    def _units(self, sim) -> list[dict]:
-        # what the review will look at: media entries still in the final tree, by folder
+    def _units(self, sim, new_folders: list[str] | None = None) -> list[dict]:
+        """The model's unit table: ``[{folder, mode, target}]`` (mode in UNIT_MODES)."""
         media_folders = [e.folder for e in sim.state.files(LIB) if e.kind in ("image", "video")]
         units: list[dict] = []
+
+        def main_target(targets: dict) -> str:
+            real = {t: n for t, n in (targets or {}).items() if t != "(quarantine)"}
+            return max(real, key=lambda t: (real[t], t)) if real else ""
+
         for folder in sorted(self.decisions.folders):
             fate = self.decisions.folders[folder]
             if self._tier(folder) == X:
                 continue
             leftover = any(P.is_under(m, folder) for m in media_folders)
-            mode = {"target": "target", "partial": "partial",
-                    "untouched": "stay"}.get(fate.state, "stay")
-            if fate.state == "absorbed":
-                if folder in self.decisions.relocate:
-                    mode = "relocate"
-                else:
-                    mode = "source" if len(fate.targets) > 1 else "absorb"
-            if leftover and mode in ("absorb", "source", "relocate"):
+            if fate.state == "target":
+                mode = "target"
+            elif fate.state == "absorbed":
+                mode = "relocate" if folder in self.decisions.relocate else "absorb"
+            elif fate.state == "partial":
+                mode = "partial"
+            else:
+                mode = "untouched"
+            if leftover and mode in ("absorb", "relocate"):
                 mode = "partial"
                 self._flag("unit-not-empty", folder,
                            "a source unit still holds media, so it is not marked absorbed",
                            "the plan leaves those files in place")
-            units.append({"folder": folder, "mode": mode, "tier": self._tier(folder),
-                          "state": fate.state, "leaving": fate.leaving,
-                          "staying": fate.staying, "targets": dict(fate.targets)})
+            target = main_target(fate.targets)
+            if mode == "relocate":
+                coser = self.decisions.relocate.get(folder, "")
+                target = P.join(coser, P.name(folder)) if coser else target
+            units.append({"folder": folder, "mode": mode, "target": target})
         for folder in sorted(self.decisions.relocate):
-            if not any(u["folder"] == folder for u in units):
-                leftover = any(P.is_under(m, folder) for m in media_folders)
-                units.append({"folder": folder, "mode": "partial" if leftover else "relocate",
-                              "tier": self._tier(folder), "state": "relocated",
-                              "leaving": 0, "staying": 0, "targets": {}})
+            if any(u["folder"] == folder for u in units):
+                continue
+            leftover = any(P.is_under(m, folder) for m in media_folders)
+            coser = self.decisions.relocate[folder]
+            units.append({"folder": folder,
+                          "mode": "partial" if leftover else "relocate",
+                          "target": P.join(coser, P.name(folder))})
+        for folder in new_folders or ():
+            units.append({"folder": folder, "mode": "target", "target": folder})
         return units
 
     def _empty_folders(self, sim) -> list[str]:
@@ -1576,7 +1698,7 @@ class _Builder:
         return sorted(d for d in dirs if d and d not in used)
 
     def _summary(self, plan: Plan, sim, units: list[dict],
-                 empty_folders: list[str]) -> dict:
+                 empty_folders: list[str], new_folders: list[str] | None = None) -> dict:
         kinds = sorted(set(a.kind for a in plan.actions), key=lambda k: KINDS[k])
         per_kind = {}
         for kind in kinds:
@@ -1590,11 +1712,10 @@ class _Builder:
         quar_bytes = sum(int(f.size or 0) for f in quarantine)
         moved = sum(1 for f in self.cat
                     if (sim.final_all.get((LIB, f.rel)) or (LIB, f.rel))[1] != f.rel)
-        dirs_new = sum(1 for e in sim.state.entries.values()
-                       if e.is_dir and e.area == LIB and e.origin is None)
+        dirs_new = len(new_folders or ())
         renumbered = sum(1 for d in self.order_decisions.values()
                          if d not in KEEP_ORDER)
-        absorbed = sum(1 for u in units if u["mode"] in ("absorb", "source"))
+        absorbed = sum(1 for u in units if u["mode"] in ("absorb", "relocate"))
         q_ops = [op for a, op in plan.ops() if op.dst_area == QUAR]
         summary = {
             "per_kind": per_kind,
@@ -1782,14 +1903,23 @@ def write_tables(plan: Plan, sim, cat, out_dir: str) -> tuple[str, str]:
         w.writerow(["folder", "mode", "tier", "sources", "n_before", "n_after",
                     "renumbered"])
         order = (plan.meta or {}).get("order") or {}
+
+        def order_decision(folder: str) -> str:
+            value = order.get(folder, "")
+            if isinstance(value, dict):
+                return str(value.get("decision", ""))
+            return str(value or "")
+
         for unit in (plan.meta or {}).get("units") or []:
             folder = unit.get("folder", "")
             n_before = len(cat.by_folder.get(folder, []))
+            final_folder = (unit.get("target") if unit.get("mode") == "relocate"
+                            else folder) or folder
             finals = [e for e in sim.state.files(LIB)
-                      if P.key(e.folder) == P.key(folder)]
+                      if P.key(e.folder) == P.key(final_folder)]
+            decision = order_decision(folder)
             w.writerow([folder, unit.get("mode", ""), unit.get("tier", ""),
-                        len(unit.get("targets") or {}) or unit.get("leaving", 0),
+                        unit.get("sources", 0) or 0,
                         n_before, len(finals),
-                        int(order.get(folder, "") not in KEEP_ORDER
-                            and order.get(folder, "") != "")])
+                        int(bool(decision) and decision not in KEEP_ORDER)])
     return manifest_path, folders_path

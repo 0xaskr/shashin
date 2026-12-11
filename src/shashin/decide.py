@@ -9,19 +9,28 @@ Inputs are the facts produced by the other packages:
 
 Rules (user decisions, in priority order):
 
-1. Target of a set: an existing **user** folder that holds a fair share of the set
-   (``claim_share`` of the set's photographs, or ``owner_share`` of the folder's
-   own photographs lie in the set) > an existing **download** folder by the same
-   test > a **new** English-named folder under the coser. Collections are sources
-   only and never targets; excluded folders are never touched.
+1. Target of a set: an existing **user** folder that holds a fair share of the
+   set (``claim_share`` of the set's photographs, or ``owner_share`` of the
+   folder's own photographs lie in the set) > an existing **download** folder by
+   the same test > a **new** ASCII-named folder under the coser (nested under the
+   character folder when the set's members mostly come from one). Collections and
+   excluded folders are never targets; a top-level download is a source only. A
+   download subfolder placed by the owner directly inside a user folder outranks
+   its parent for its own set, and no folder is chosen when another candidate is
+   its subfolder holding more of the set.
 2. Inside a set, every photograph keeps exactly one file, the best version, in the
    target. Other copies in download/collection folders go to quarantine. Copies in
-   *other user folders* are never moved; they are reported.
-3. Photographs of the set missing from the target move in (the best version).
-4. A source folder whose media all leave is *absorbed*; its leftovers are listed
-   for cleanup. One that keeps media (other sets, noise) is *partial* and reported.
-5. Links that rest on embeddings alone (no shared verified photograph between the
-   source folder and the target) are marked ``confirm`` for the user.
+   *other user folders* are never moved; they are reported (``untouched``).
+3. Photographs of the set missing from the target move in (the best version). A
+   target file is never replaced by a byte-identical copy or one with the same rank.
+4. A source folder whose media all leave is *absorbed*; leftovers go to a cleanup
+   list. A download/collection folder whose images mostly (``WRAPPER``) go to one
+   target follows that target with its remaining images and its videos. Any other
+   folder that keeps media is ``partial`` and gets a review item.
+5. Links that rest on embeddings alone (no chain of shared verified photographs
+   between the source folder and the target) are marked ``confirm`` for the user.
+6. A folder outside ``multi_set`` whose leaving files go to several targets is not
+   moved at all; it gets a ``folder-split-by-clustering`` review item.
 
 Pure planning: no file access. Ordering, numbering and op generation are done by
 ``shashin.plan.builder`` from these decisions.
@@ -29,7 +38,7 @@ Pure planning: no file access. Ordering, numbering and op generation are done by
 from __future__ import annotations
 
 import math
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field
 from typing import Callable, Iterable
 
@@ -39,6 +48,10 @@ from .tiers import C, D, RANK, U, X
 CLAIM_SHARE = 0.30     # a folder holding this share of a set's photographs can be its target
 OWNER_SHARE = 0.80     # ... or a folder whose own photographs lie this much in the set
 MIN_CLAIM = 3          # never claim on fewer photographs than this
+WRAPPER = 0.90         # share of a source folder's images that makes the rest follow
+SPLIT_SHARE = 0.10     # a target needs this share of a folder's leaving files (M8)
+DUP_USER_SHARE = 0.90  # two user folders sharing this share of the smaller one are duplicates
+CHARACTER_SHARE = 0.60  # members mostly under one character folder -> nest the new set there
 
 
 @dataclass
@@ -48,6 +61,7 @@ class SetDecision:
     target_mode: str                  # user | download | new | none
     photographs: list[str]            # photograph ids in the set
     bring: dict[str, str] = field(default_factory=dict)        # rel to move in -> photograph id
+    bring_media: dict[str, str] = field(default_factory=dict)  # rel (image or video) -> reason
     redundant: dict[str, str] = field(default_factory=dict)    # rel to quarantine -> keeper rel (current path)
     replace: dict[str, str] = field(default_factory=dict)      # better rel moving in -> target rel it replaces
     untouched: dict[str, str] = field(default_factory=dict)    # rel left in another user folder -> why
@@ -83,6 +97,10 @@ class Decisions:
     loose: list[SetDecision] = field(default_factory=list)
     #: top-level download folder -> coser folder it belongs under (its name is kept)
     relocate: dict[str, str] = field(default_factory=dict)
+    #: non-media files of absorbed folders, for the cleanup batch
+    cleanup: list[str] = field(default_factory=list)
+    #: folders the plan will create (their names are already ASCII and unique)
+    new_folders: list[str] = field(default_factory=list)
 
     def by_target(self) -> dict[str, list[SetDecision]]:
         d: dict[str, list[SetDecision]] = defaultdict(list)
@@ -106,21 +124,64 @@ def best_of(groups, rels: list[str]) -> str:
     return min(rels, key=lambda r: (groups.rank.get(r, 1 << 20), r))
 
 
+def rank_of(groups, rel: str) -> int:
+    if groups is None:
+        return 0
+    return groups.rank.get(rel, 1 << 20)
+
+
+def _hash(cat, rel: str) -> str:
+    f = cat.get(rel)
+    return (f.hash or "") if f is not None else ""
+
+
+def _naming():
+    try:
+        from . import naming  # lazy: the naming package may still be landing
+        return naming
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def new_folder_name(label: str) -> str:
+    """An ASCII, Windows-safe folder name from a set label ('' label -> '')."""
+    label = (label or "").strip()
+    if not label:
+        return ""
+    nm = _naming()
+    if nm is not None:
+        try:
+            safe = nm.safe_name(label)
+            ascii_name = nm.ascii_folder_name(safe)
+            if ascii_name:
+                return ascii_name.replace("/", "_").strip()
+        except Exception:  # noqa: BLE001
+            pass
+    import re
+    s = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", label)
+    s = s.encode("ascii", "ignore").decode()
+    s = re.sub(r"\s+", " ", s).strip(" ._-")
+    return s or "set"
+
+
 def default_coser_of(tiers) -> Callable[[str], str]:
-    """Coser folder for a member folder: the first path component when it is a user
-    folder, else the longest user top-level name it starts with ('CoserA - set' ->
-    'CoserA'), else the first component."""
+    """Coser folder for a member folder: a *user* top-level folder, or ''.
+
+    'CoserA - set' -> 'CoserA' when a user top-level folder 'CoserA' exists; a
+    publisher or collection top level never becomes a coser (the set needs a home).
+    """
     tops = sorted((t for t in tiers.ctx.top_folders if tiers.of(t) == U), key=len, reverse=True)
 
     def coser_of(folder: str) -> str:
         top = P.parts(folder)[0] if folder else ""
-        if tiers.of(top) == U:
+        if top and tiers.of(top) == U:
             return top
         low = top.casefold()
         for t in tops:
-            if low.startswith(t.casefold()):
+            tl = t.casefold()
+            if tl != low and low.startswith(tl):
                 return t
-        return top
+        return ""
     return coser_of
 
 
@@ -139,6 +200,10 @@ class Decider:
         # are quarantined, so no set may choose one as its target
         self.skip_targets = {P.key(f) for f in (skip_targets or ())}
         self.review: list[dict] = []
+        self.new_folders: list[str] = []
+        self.cleanup: list[str] = []
+        self._new_keys: set[str] = set()
+        self._existing_keys: set[str] = set()
 
     # photographs held by a folder (distinct ids)
     def _folder_photos(self) -> dict[str, set[str]]:
@@ -155,36 +220,55 @@ class Decider:
                 cp[photo_id(self.groups, f.rel)].append(f.rel)
         return cp
 
+    # ------------------------------------------------------------------ target
     def choose_target(self, photos: set[str], folder_photos, holders) -> tuple[str, str, str]:
         """(target folder, mode, why) for a set given as photograph ids."""
         n = len(photos)
-        best = None
+        need = min(self.min_claim, n)
+        cands = []
         for folder in holders:
             t = self.tiers.of(folder)
             if t not in (U, D):
                 continue
             if P.key(folder) in self.skip_targets:
                 continue
+            if t == D and len(P.parts(folder)) <= 1:
+                continue                       # M6: a top-level download is a source only
             held = len(photos & folder_photos[folder])
             own = len(folder_photos[folder])
-            if held < min(self.min_claim, n):
-                continue
             claims = held >= self.claim_share * n or (own and held >= self.owner_share * own)
-            if not claims:
+            placed = (t == D and len(P.parts(folder)) >= 3
+                      and self.tiers.of(P.parent(folder)) == U)
+            if not claims and not (t == U and held >= need):
                 continue
-            # user before download, then the folder holding more of the set, then the
-            # deeper (more specific) folder; the name only breaks exact ties
-            key = (RANK[t], held, len(P.parts(folder)), folder)
-            if best is None or key > best[0]:
-                best = (key, folder, t, held, own)
-        if best:
-            _, folder, t, held, own = best
-            return folder, ("user" if t == U else "download"), \
-                f"holds {held} of the set's {n} photographs ({own} of its own)"
+            cands.append({"folder": folder, "tier": t, "held": held, "own": own,
+                          "claims": claims, "rank": RANK[U] if placed else RANK[t]})
+        # M3: never a proper ancestor of another candidate that holds more of the set
+        cands = [c for c in cands
+                 if not any(o is not c and o["held"] > c["held"]
+                            and P.is_under(o["folder"], c["folder"])
+                            and P.key(o["folder"]) != P.key(c["folder"])
+                            for o in cands)]
+        # M2: a user folder holding at least MIN_CLAIM photographs beats a download
+        # that only claims through owner_share
+        user_cands = [c for c in cands if c["tier"] == U and c["held"] >= need]
+        if user_cands:
+            floor = self.claim_share * n
+            cands = [c for c in cands
+                     if not (c["tier"] == D and not c["claims"] and c["held"] < floor)]
+        if cands:
+            best = max(cands, key=lambda c: (c["rank"], c["held"],
+                                             len(P.parts(c["folder"])), c["folder"]))
+            folder = best["folder"]
+            mode = "user" if best["tier"] == U else "download"
+            return folder, mode, (f"holds {best['held']} of the set's {n} photographs "
+                                  f"({best['own']} of its own)")
         return "", "new", "no user or download folder holds a fair share of the set"
 
+    # ------------------------------------------------------------------ walking
     def decide(self) -> Decisions:
         cat, groups = self.cat, self.groups
+        self._existing_keys = {P.key(f) for f in cat.folders()}
         folder_photos = self._folder_photos()
         copies = self._copies()
         sets: list[SetDecision] = []
@@ -205,30 +289,101 @@ class Decider:
             label = ""
             if mode == "new":
                 label = (self.label_fn(all_rels) or "").strip()
-                if not label:
-                    self.review.append({"category": "set-needs-name", "where": max(holders, key=holders.get),
-                                        "detail": f"cluster {c.id}: {len(photos)} photographs in "
-                                                  f"{len(holders)} folders, no user/download home and no label",
-                                        "advice": "name the set or leave it in place"})
+                target = self._new_target(label, all_rels, holders)
+                if not target:
                     continue
-                coser = self.coser_of(max(holders, key=lambda f: (holders[f], f)))
-                target = P.join(coser, label)
             d = SetDecision(cluster=c.id, target=target, target_mode=mode,
                             photographs=sorted(photos), label=label, why=why)
             self._fill(d, photos, copies)
+            d.evidence = self._evidence(d, photos, copies, folder_photos, holders)
             for p in photos:
                 claimed[p] = target
             sets.append(d)
         loose = self._loose(copies, claimed)
-        fates = self._fates(list(sets) + list(loose))
+        self._report_untouched(sets, loose)
+        self._folder_splits(sets, loose)
+        self._follow_media(sets)
+        self._duplicate_user_folders(folder_photos)
+        all_decisions = list(sets) + list(loose)
+        fates = self._fates(all_decisions)
         relocate = self._relocate(fates)
         self._split_suggestions()
-        return Decisions(sets, fates, self.review, loose, relocate)
+        return Decisions(sets, fates, self.review, loose, relocate,
+                         cleanup=self.cleanup, new_folders=self.new_folders)
 
+    # ------------------------------------------------------------------ new home
+    def _new_target(self, label: str, rels: list[str], holders: Counter) -> str:
+        name = new_folder_name(label)
+        if not name:
+            self.review.append({"category": "set-needs-name",
+                                "where": max(holders, key=holders.get) if holders else "",
+                                "detail": "a set with no user/download home and no usable label",
+                                "advice": "name the set or leave it in place"})
+            return ""
+        coser = self.coser_of(max(holders, key=lambda f: (holders[f], f))) if holders else ""
+        if not coser:
+            self.review.append({"category": "set-needs-home",
+                                "where": max(holders, key=holders.get) if holders else "",
+                                "detail": "the set has no user top-level folder to live under",
+                                "advice": "create or rename the coser folder, or name the set "
+                                          "by hand"})
+            return ""
+        parent = coser
+        character = self._character_folder(rels, coser)
+        if character:
+            parent = character
+        cand = P.join(parent, name)
+        if self._target_taken(cand):
+            month = self._shoot_month(rels)
+            alt = P.join(parent, f"{name}_{month}") if month else ""
+            if alt and not self._target_taken(alt):
+                cand = alt
+            else:
+                self.review.append({"category": "new-folder-collision", "where": cand,
+                                    "detail": f"the new folder name {P.name(cand)!r} is already "
+                                              f"taken (case-insensitively)",
+                                    "advice": "give the set a distinct label and re-run"})
+                return ""
+        self._new_keys.add(P.key(cand))
+        self.new_folders.append(cand)
+        return cand
+
+    def _target_taken(self, folder: str) -> bool:
+        return P.key(folder) in self._existing_keys or P.key(folder) in self._new_keys
+
+    def _character_folder(self, rels: list[str], coser: str) -> str:
+        """The character folder most of the set's members live under, if any."""
+        if not rels:
+            return ""
+        counts: Counter = Counter()
+        for r in rels:
+            parts = P.parts(r)
+            if len(parts) >= 3 and parts[0].casefold() == coser.casefold():
+                counts["/".join(parts[:2])] += 1
+        if not counts:
+            return ""
+        folder, n = counts.most_common(1)[0]
+        if n < CHARACTER_SHARE * len(rels):
+            return ""
+        if P.key(folder) not in self._existing_keys:
+            return ""
+        if self.tiers.of(folder) != U:
+            return ""
+        return folder
+
+    def _shoot_month(self, rels: list[str]) -> str:
+        months = Counter()
+        for r in rels:
+            f = self.cat.get(r)
+            day = (f.taken[:7] if f is not None else "") or ""
+            if len(day) == 7:
+                months[day] += 1
+        return months.most_common(1)[0][0] if months else ""
+
+    # ------------------------------------------------------------------ per photo
     def _fill(self, d: SetDecision, photos: set[str], copies: dict[str, list[str]]) -> None:
-        tiers, groups = self.tiers, self.groups
+        tiers, groups, cat = self.tiers, self.groups, self.cat
         tkey = P.key(d.target)
-        shared_by_src: Counter = Counter()
         for p in sorted(photos):
             rels = copies.get(p, [p])
             in_target = [r for r in rels if P.key(P.parent(r)) == tkey]
@@ -242,9 +397,8 @@ class Decider:
                                       else "set member inside another user folder")
                     if P.key(P.parent(r)) != tkey:
                         u_by_folder[P.parent(r)].append(r)
-            # two versions of one photograph inside one user folder leave that
-            # folder with two versions; keep the better one there and quarantine
-            # the other. Nothing is pulled out of the folder into the target.
+            # two versions inside one user folder would leave it with two versions:
+            # keep the better one there and quarantine the other (reversible)
             for folder, rs in sorted(u_by_folder.items()):
                 if len(rs) < 2:
                     continue
@@ -260,9 +414,8 @@ class Decider:
                     "advice": "the folder keeps one version; quarantine is reversible"})
             if in_target:
                 keep_t = best_of(groups, in_target)
-                for r in movable:
-                    shared_by_src[P.parent(r)] += 1
-                if best in movable:
+                same_copy = (best in movable and self._same_copy(best, keep_t))
+                if best in movable and not same_copy:
                     # a better version lives outside: it takes the target copy's place
                     d.replace[best] = keep_t
                     d.redundant[keep_t] = best
@@ -273,11 +426,18 @@ class Decider:
                         if r != best:
                             d.redundant[r] = best
                 else:
+                    # byte-identical or equal-rank copy: never swap the owner's file,
+                    # and never quarantine the recorded keeper (invariant 5)
                     for r in in_target:
-                        if r != keep_t:
+                        if r != keep_t and self._can_quarantine(r):
                             d.redundant[r] = keep_t
                     for r in movable:
-                        d.redundant[r] = keep_t
+                        if self._is_keeper(r):
+                            d.untouched[r] = ("byte-identical copy of the target file; "
+                                              "left in place")
+                            continue
+                        if r != keep_t and self._can_quarantine(r):
+                            d.redundant[r] = keep_t
             else:
                 if not movable:
                     continue                      # only in other user folders: untouched
@@ -286,17 +446,74 @@ class Decider:
                 for r in movable:
                     if r != take:
                         d.redundant[r] = take
-                if len(rels) > 1:
-                    for r in movable:
-                        shared_by_src[P.parent(r)] += 1
-        for r in list(d.bring) + list(d.redundant) + list(d.replace):
+        self._recompute_sources(d)
+
+    def _same_copy(self, a: str, b: str) -> bool:
+        ha, hb = _hash(self.cat, a), _hash(self.cat, b)
+        if ha and hb:
+            return ha == hb
+        return rank_of(self.groups, a) == rank_of(self.groups, b)
+
+    def _is_keeper(self, rel: str) -> bool:
+        if self.groups is None:
+            return False
+        gid = self.groups.group_of.get(rel)
+        return gid is not None and self.groups.keeper.get(gid) == rel
+
+    def _can_quarantine(self, rel: str) -> bool:
+        """Never quarantine the recorded best version: invariant 5 keeps it in the library."""
+        return not self._is_keeper(rel)
+
+    @staticmethod
+    def _recompute_sources(d: SetDecision) -> None:
+        tkey = P.key(d.target)
+        d.sources = {}
+        for r in list(d.bring) + list(d.bring_media) + list(d.replace) + list(d.redundant):
             f = P.parent(r)
             if P.key(f) != tkey:
                 d.sources[f] = d.sources.get(f, 0) + 1
-        # a source is linked to the set by a verified photograph it shares with
-        # another holder, or only by embedding similarity (needs confirmation)
+
+    # ------------------------------------------------------------------ evidence
+    def _evidence(self, d: SetDecision, photos: set[str], copies, folder_photos,
+                  holders: Counter) -> dict[str, str]:
+        """Source folders connected to the target through shared photograph groups."""
+        graph: dict[str, set[str]] = defaultdict(set)
+        folder_key: dict[str, str] = {}
+        for p in photos:
+            rels = [r for r in copies.get(p, [p])
+                    if self.tiers.of(P.parent(r)) != X]
+            folders = sorted({P.parent(r) for r in rels})
+            for f in folders:
+                folder_key[P.key(f)] = f
+                graph[f]
+            for i, a in enumerate(folders):
+                for b in folders[i + 1:]:
+                    graph[a].add(b)
+                    graph[b].add(a)
+        target_key = P.key(d.target)
+        root = ""
+        for f in graph:
+            if P.key(f) == target_key:
+                root = f
+                break
+        if not root and holders:
+            # a new folder: the largest holder is the root of the set
+            top = max(holders, key=lambda f: (holders[f], f))
+            root = folder_key.get(P.key(top), top if top in graph else "")
+        seen = set()
+        if root:
+            todo = deque([root])
+            seen.add(P.key(root))
+            while todo:
+                cur = todo.popleft()
+                for nxt in graph.get(cur, ()):  # noqa: B007
+                    if P.key(nxt) not in seen:
+                        seen.add(P.key(nxt))
+                        todo.append(nxt)
+        out: dict[str, str] = {}
         for f in d.sources:
-            d.evidence[f] = "verified" if shared_by_src[f] else "embedding"
+            out[f] = "verified" if P.key(f) in seen else "embedding"
+        return out
 
     # ------------------------------------------------------------------ loose
     def _loose(self, copies: dict[str, list[str]], claimed: dict[str, str]) -> list[SetDecision]:
@@ -330,8 +547,7 @@ class Decider:
                             photographs=[gid],
                             why="photograph with several versions, no set claimed it")
             if users:
-                keep_t = best_of(groups, users)
-                target = P.parent(keep_t)
+                target = P.parent(best_of(groups, users))
                 tkey = P.key(target)
                 in_target = [r for r in users if P.key(P.parent(r)) == tkey]
                 keep_t = best_of(groups, in_target)
@@ -342,23 +558,22 @@ class Decider:
                 for r in dcs:
                     if r != best:
                         d.redundant[r] = best
-                if best in dcs:
-                    # a better copy outside the user folders replaces the target copy
+                if best in dcs and not self._same_copy(best, keep_t):
                     d.replace[best] = keep_t
                     d.redundant[keep_t] = best
+                elif best in dcs:
+                    if self._can_quarantine(best):
+                        d.redundant[best] = keep_t
+                    else:
+                        d.untouched[best] = ("byte-identical copy of the user-folder "
+                                             "copy; left in place")
                 elif P.key(P.parent(best)) != tkey:
-                    # the best version lives in another user folder: leave it there
                     d.untouched[best] = "the best version lives in another user folder"
-                else:
-                    for r in in_target:
-                        if r != keep_t:
-                            d.redundant[r] = best
                 other_u: dict[str, list[str]] = defaultdict(list)
                 for r in users:
                     if P.key(P.parent(r)) != tkey:
                         d.untouched[r] = "another user folder holds a copy"
                         other_u[P.parent(r)].append(r)
-                # keep one version per user folder: the better one there stays
                 for folder, rs in sorted(other_u.items()):
                     if len(rs) < 2:
                         continue
@@ -373,20 +588,183 @@ class Decider:
                                   f"folder; kept {P.name(local)}",
                         "advice": "the folder keeps one version; quarantine is reversible"})
             else:
-                # no user copy: the best copy stays, the others are redundant
                 d.target = P.parent(best)
                 for r in rels:
                     if r != best:
                         d.redundant[r] = best
-            tkey = P.key(d.target)
-            for r in list(d.replace) + list(d.redundant):
-                f = P.parent(r)
-                if P.key(f) != tkey:
-                    d.sources[f] = d.sources.get(f, 0) + 1
-            for f in d.sources:
-                d.evidence[f] = "verified"
+            self._recompute_sources(d)
             out.append(d)
         return out
+
+    # ------------------------------------------------------------------ reports
+    def _report_untouched(self, sets: list[SetDecision], loose: list[SetDecision]) -> None:
+        """M2: every copy left in another user folder is reported."""
+        for d in list(sets) + list(loose):
+            per_folder: Counter = Counter(P.parent(r) for r in d.untouched)
+            for folder, n in sorted(per_folder.items()):
+                category = ("set-split-across-user-folders"
+                            if n >= min(self.min_claim, len(d.photographs))
+                            else "copy-in-other-user-folder")
+                self.review.append({
+                    "category": category, "where": folder,
+                    "detail": f"{n} photograph(s) of a set targeted at {d.target!r} "
+                              f"stay in this user folder (copies in user folders are never "
+                              f"moved)",
+                    "advice": "decide by hand whether these belong to the set or are a "
+                              "second copy of it"})
+
+    def _folder_splits(self, sets: list[SetDecision], loose: list[SetDecision]) -> None:
+        """M8: a folder outside multi_set sending files to several targets stays put."""
+        multi = {P.key(x) for x in getattr(self.tiers.ctx, "multi_set", set())}
+        dest: dict[str, Counter] = defaultdict(Counter)
+        for d in list(sets):
+            if d.target_mode == "stay":
+                continue
+            for r in list(d.bring) + list(d.replace):
+                dest[P.parent(r)][d.target] += 1
+        flagged = set()
+        for folder, counts in sorted(dest.items()):
+            t = self.tiers.of(folder)
+            if t not in (D, C) or P.key(folder) in multi:
+                continue
+            total = sum(counts.values())
+            if total < 3:
+                continue
+            big = {target: n for target, n in counts.items()
+                   if n >= max(2, math.ceil(SPLIT_SHARE * total))}
+            if len(big) < 2:
+                continue
+            flagged.add(P.key(folder))
+            self.review.append({
+                "category": "folder-split-by-clustering", "where": folder,
+                "detail": f"{total} file(s) would go to {len(big)} targets: "
+                          + ", ".join(f"{n} -> {t}" for t, n in big.items()),
+                "advice": "the clustering split one folder between several sets; none of its "
+                          "files are moved until the owner decides"})
+        if not flagged:
+            return
+        for d in list(sets) + list(loose):
+            for mapping in (d.bring, d.bring_media, d.replace):
+                for r in [r for r in mapping if P.key(P.parent(r)) in flagged]:
+                    mapping.pop(r, None)
+            self._recompute_sources(d)
+
+    def _follow_media(self, sets: list[SetDecision]) -> None:
+        """B1: a source folder that feeds one target almost entirely follows it."""
+        multi = {P.key(x) for x in getattr(self.tiers.ctx, "multi_set", set())}
+        leaving: dict[str, str] = {}
+        for d in sets:
+            if d.target_mode == "stay":
+                continue
+            for r in list(d.bring) + list(d.replace):
+                leaving[P.rel(r)] = d.target
+        by_folder: dict[str, Counter] = defaultdict(Counter)
+        for rel, target in leaving.items():
+            by_folder[P.parent(rel)][target] += 1
+        followed: set[str] = set()
+        for folder in sorted(by_folder):
+            if P.key(folder) in multi:
+                continue
+            tier = self.tiers.of(folder)
+            if tier not in (D, C):
+                continue
+            files = self.cat.by_folder.get(folder, [])
+            images = [f for f in files if f.kind == "image"]
+            if not images:
+                continue
+            counts = by_folder[folder]
+            target, n_top = counts.most_common(1)[0]
+            if n_top < WRAPPER * len(images):
+                continue
+            cands = [d for d in sets if P.key(d.target) == P.key(target)]
+            if not cands:
+                continue
+            d = max(cands, key=lambda s: (len(s.photographs), s.target))
+            followed.add(P.key(folder))
+            for f in files:
+                if f.kind == "video" and f.rel not in leaving and f.rel not in d.bring_media:
+                    d.bring_media[f.rel] = "folder follows its set (video keeps its name)"
+                elif f.kind == "image" and f.rel not in leaving \
+                        and f.rel not in d.bring and f.rel not in d.replace \
+                        and f.rel not in d.redundant and f.rel not in d.bring_media:
+                    d.bring_media[f.rel] = "folder follows its set (leftover image)"
+                elif f.kind not in ("image", "video", "sidecar") \
+                        and f.rel not in self.cleanup:
+                    self.cleanup.append(f.rel)
+            self._recompute_sources(d)
+        # partial folders (some media leave, some stay) are reported, never silently kept
+        for folder in sorted(by_folder):
+            if P.key(folder) in followed:
+                continue
+            tier = self.tiers.of(folder)
+            if tier not in (D, C):
+                continue
+            files = self.cat.by_folder.get(folder, [])
+            media = [f for f in files if f.kind in ("image", "video")]
+            n_leave = sum(1 for f in media if f.rel in leaving)
+            if media and n_leave and n_leave < len(media):
+                self.review.append({
+                    "category": "partial-leftover", "where": folder,
+                    "detail": f"{n_leave} of {len(media)} media files leave, "
+                              f"{len(media) - n_leave} stay behind",
+                    "advice": "look at the leftovers: they may belong to another set or be "
+                              "noise the owner wants to keep"})
+
+    def _duplicate_user_folders(self, folder_photos: dict[str, set[str]]) -> None:
+        """M4: two user folders holding the same photographs are reported, not touched."""
+        photos: dict[str, list[str]] = defaultdict(list)
+        for folder, ids in folder_photos.items():
+            if self.tiers.of(folder) != U:
+                continue
+            for p in ids:
+                photos[p].append(folder)
+        shared: Counter = Counter()
+        for p, folders in photos.items():
+            folders = sorted(folders)
+            for i, a in enumerate(folders):
+                for b in folders[i + 1:]:
+                    shared[(a, b)] += 1
+        for (a, b), n in sorted(shared.items()):
+            smaller = min(len(folder_photos[a]), len(folder_photos[b]))
+            if smaller < self.min_claim:
+                continue
+            if n >= DUP_USER_SHARE * smaller:
+                self.review.append({
+                    "category": "duplicate-user-folders", "where": a,
+                    "detail": f"{n} of {smaller} photographs are also in {b!r} "
+                              f"(a second user folder)",
+                    "advice": "decide by hand which folder to keep; the plan moves nothing"})
+
+    # ------------------------------------------------------------------ fates
+    def _fates(self, sets: list[SetDecision]) -> dict[str, FolderFate]:
+        leaving: dict[str, Counter] = defaultdict(Counter)
+        for s in sets:
+            for r in list(s.bring) + list(s.bring_media) + list(s.replace):
+                leaving[P.parent(r)][s.target] += 1
+            for r in s.redundant:
+                if P.key(P.parent(r)) != P.key(s.target):
+                    leaving[P.parent(r)]["(quarantine)"] += 1
+        targets = {P.key(s.target) for s in sets if s.target_mode != "stay"}
+        fates = {}
+        for folder in sorted(self.cat.by_folder):
+            if self.tiers.of(folder) == X:
+                continue
+            files = self.cat.by_folder[folder]
+            n_media = sum(1 for f in files if f.kind in ("image", "video"))
+            n_leave = sum(leaving[folder].values())
+            if P.key(folder) in targets:
+                state = "target"
+            elif n_leave and n_leave >= n_media:
+                state = "absorbed"
+            elif n_leave:
+                state = "partial"
+            else:
+                state = "untouched"
+            if state != "untouched" or P.key(folder) in targets:
+                fates[folder] = FolderFate(folder, self.tiers.of(folder), state,
+                                           n_leave, n_media - n_leave,
+                                           dict(leaving[folder]))
+        return fates
 
     # --------------------------------------------------------------- relocate
     def _relocate(self, fates: dict[str, FolderFate]) -> dict[str, str]:
@@ -473,30 +851,3 @@ class Decider:
                 "advice": "look at the folder: it may hold several sets; the plan does "
                           "not split it automatically",
                 "data": {"folder": folder, "images": total, "clusters": clusters}})
-
-    def _fates(self, sets: list[SetDecision]) -> dict[str, FolderFate]:
-        leaving: dict[str, Counter] = defaultdict(Counter)
-        for s in sets:
-            for r in list(s.bring) + list(s.replace):
-                leaving[P.parent(r)][s.target] += 1
-            for r in s.redundant:
-                if P.key(P.parent(r)) != P.key(s.target):
-                    leaving[P.parent(r)]["(quarantine)"] += 1
-        targets = {P.key(s.target) for s in sets if s.target_mode != "stay"}
-        fates = {}
-        for folder in sorted(self.cat.by_folder):
-            t = self.tiers.of(folder)
-            imgs = [f for f in self.cat.by_folder[folder] if f.kind == "image"]
-            n_leave = sum(leaving[folder].values())
-            if P.key(folder) in targets:
-                state = "target"
-            elif n_leave and n_leave >= len(imgs):
-                state = "absorbed"
-            elif n_leave:
-                state = "partial"
-            else:
-                state = "untouched"
-            if state != "untouched" or P.key(folder) in targets:
-                fates[folder] = FolderFate(folder, t, state, n_leave, len(imgs) - n_leave,
-                                           dict(leaving[folder]))
-        return fates

@@ -145,12 +145,18 @@ def _write_rows(path: str, columns: list[str], rows: list[dict]) -> None:
 
 def _write_tables(plan, out_dir: str) -> list[str]:
     meta = plan.meta or {}
+
+    def decision(value) -> str:
+        return str(value.get("decision", "")) if isinstance(value, dict) else str(value or "")
+
     units_path = os.path.join(out_dir, "units.csv")
-    _write_rows(units_path, ["folder", "mode", "tier", "state", "leaving", "staying"],
-                list(meta.get("units") or []))
+    _write_rows(units_path, ["folder", "mode", "target"],
+                [{"folder": u.get("folder", ""), "mode": u.get("mode", ""),
+                  "target": u.get("target", "")}
+                 for u in (meta.get("units") or []) if isinstance(u, dict)])
     order_path = os.path.join(out_dir, "order.csv")
     _write_rows(order_path, ["folder", "decision"],
-                [{"folder": f, "decision": d}
+                [{"folder": f, "decision": decision(d)}
                  for f, d in sorted((meta.get("order") or {}).items())])
     decision_path = os.path.join(out_dir, "order_decision.csv")
     _write_rows(decision_path, ["folder", "decision"],
@@ -210,6 +216,12 @@ def run(cfg, args) -> int:
     if groups is None:
         print("warning: no PhotoGroups; version/duplicate handling is disabled")
 
+    from ..tiers import require_excludes
+    try:
+        require_excludes(cfg, cat)      # M10: a typo in `exclude` must stop the run
+    except ValueError as exc:
+        print(f"config error: {exc}")
+        return 2
     tiers = Tiers(cfg, TierContext.load(cfg, cat))
     from ..decide import Decider
     from ..plan.builder import duplicate_folder_fixes
@@ -232,10 +244,17 @@ def run(cfg, args) -> int:
     from ..plan.simulate import simulate
     sim = simulate(plan, cat)
     meta = plan.meta or {}
+
+    def _decision(value) -> str:
+        if isinstance(value, dict):
+            return str(value.get("decision", ""))
+        return str(value or "")
+
+    order = {str(f): _decision(v) for f, v in (meta.get("order") or {}).items()}
     ctx = ReviewContext.from_cfg(
         cfg, plan, catalog=cat, groups=groups,
         units=list(meta.get("units") or []),
-        order=dict(meta.get("order") or {}),
+        order=order,
         series=list(meta.get("series") or []))
     report = review(ctx)
     txt, js = report.save(out_dir)

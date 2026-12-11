@@ -43,8 +43,8 @@ def make_cat(cfg, rows):
     return Catalog(files)
 
 
-def make_tiers(cfg, cat):
-    return Tiers(cfg, TierContext.from_catalog(cat))
+def make_tiers(cfg, cat, multi_set=()):
+    return Tiers(cfg, TierContext.from_catalog(cat, set(multi_set or ())))
 
 
 def make_groups(spec: dict[str, list[str]]) -> PhotoGroups:

@@ -46,3 +46,20 @@ def test_unreadable_file_is_an_error_not_a_hash(tmp_path):
     (tmp_path / "lib" / "CoserA" / "Set2" / "2.jpg").unlink()
     n = fill_hashes(cfg, cat)
     assert n["errors"] == 1 and cat["CoserA/Set2/2.jpg"].hash == ""
+
+
+def test_hash_command_keeps_other_catalog_facts(tmp_path, capsys):
+    import argparse
+
+    from shashin.catalog import Catalog
+    from shashin.commands.hash import run
+    cfg, cat = _lib(tmp_path)
+    cat["CoserA/Set1/1.jpg"].extra["quality"] = {"resid1": "0.5"}
+    path = str(tmp_path / "work" / "catalog.jsonl")
+    cat.save(path)
+    rc = run(cfg, argparse.Namespace(catalog=path, workers=2, force=False))
+    assert rc == 0
+    again = Catalog.load(path)
+    assert again["CoserA/Set1/1.jpg"].hash == again["CoserA/Set2/1.jpg"].hash != ""
+    assert again["CoserA/Set1/1.jpg"].extra["quality"] == {"resid1": "0.5"}
+    assert "1 identical groups, 1 extra copies" in capsys.readouterr().out

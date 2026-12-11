@@ -79,7 +79,7 @@ def test_merge_renumbers_1_to_n_with_series_blocks(tmp_path):
     two = [final["CoserA/Set Two [8P-10MB]/t1.jpg"]]
     assert one == [UF + "/004_s1.jpg", UF + "/005_s2.jpg"]
     assert two == [UF + "/006_t1.jpg"]
-    assert plan.meta["order"][UF] == "keep"
+    assert plan.meta["order"][UF]["decision"] == "keep"
 
 
 def test_replace_takes_the_replaced_copy_stem(tmp_path):
@@ -136,7 +136,7 @@ def test_order_fix_renumbers_an_untouched_folder(tmp_path):
     final = [sim.final_of(f"CoserA/Fixed Outfit/{n}.jpg")[1] for n in ("2", "10", "1")]
     assert final == ["CoserA/Fixed Outfit/001_2.jpg", "CoserA/Fixed Outfit/002_10.jpg",
                      "CoserA/Fixed Outfit/003_1.jpg"]
-    assert plan.meta["order"]["CoserA/Fixed Outfit"] == "renumber"
+    assert plan.meta["order"]["CoserA/Fixed Outfit"]["decision"] == "renumber"
 
 
 def test_summary_and_tables_are_consistent(tmp_path):
