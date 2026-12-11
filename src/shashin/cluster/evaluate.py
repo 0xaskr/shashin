@@ -224,6 +224,108 @@ def _cross_folder(clustering, truth: Truth) -> dict:
     }
 
 
+# --------------------------------------------------------------- identity links
+def _majority_folder(clustering, truth: Truth, covered: set[str]) -> dict[int, str]:
+    """cluster -> the true folder most of its labelled images come from."""
+    per_cluster: dict[int, Counter] = defaultdict(Counter)
+    for r, lab in truth.label_of.items():
+        if r not in covered:
+            continue
+        p = int(clustering.of(r))
+        if p >= 0:
+            per_cluster[p][lab] += 1
+    return {c: min(cnt.items(), key=lambda kv: (-kv[1], kv[0]))[0]
+            for c, cnt in per_cluster.items()}
+
+
+def photo_identity_links(clustering, truth: Truth,
+                         photo_groups: dict[str, str] | None) -> dict:
+    """Independent check from verified photograph identity, not from similarity.
+
+    ``photos/groups.csv`` joins copies of one photograph. A group that holds a
+    user-folder (labelled) image *and* a download/collection copy tells us where that
+    scattered copy belongs. For every such unlabelled image we report whether it
+    landed
+
+    * in the same cluster as its user-folder partner, and
+    * in a cluster whose majority user folder (by labelled images) is the partner's
+      folder.
+
+    The first share is strict (the cluster must be the partner's own); the second
+    allows the cluster to be dominated by the right set even when the partner itself
+    is noise or a different cluster of the same set. Both denominators are the number
+    of scattered copies that have a verified user-folder partner.
+    """
+    if not photo_groups:
+        return {"available": False, "reason": "no photo groups (photos/groups.csv)"}
+    covered = set(clustering.assign)
+    groups: dict[str, list[str]] = defaultdict(list)
+    for r, g in photo_groups.items():
+        if r in covered:
+            groups[g].append(r)
+    majority = _majority_folder(clustering, truth, covered)
+    links = same = majority_hit = noise = 0
+    per_tier: dict[str, Counter] = {"download": Counter(), "collection": Counter()}
+    missed: list[dict] = []
+    for g, rels in groups.items():
+        partners = [r for r in rels if r in truth.label_of]
+        scattered = [r for r in rels if truth.unlabeled.get(r) in ("download", "collection")]
+        if not partners or not scattered:
+            continue
+        labels = Counter(truth.label_of[r] for r in partners)
+        partner_label = min(labels.items(), key=lambda kv: (-kv[1], kv[0]))[0]
+        partner_clusters = {int(clustering.of(r)) for r in partners} - {NOISE}
+        for r in scattered:
+            links += 1
+            tier = truth.unlabeled[r]
+            c = int(clustering.of(r))
+            hit = c != NOISE and c in partner_clusters
+            hit_major = c != NOISE and majority.get(c) == partner_label
+            per_tier[tier]["links"] += 1
+            if hit:
+                same += 1
+                per_tier[tier]["same_cluster"] += 1
+            if hit_major:
+                majority_hit += 1
+                per_tier[tier]["majority_folder"] += 1
+            if c == NOISE:
+                noise += 1
+                per_tier[tier]["noise"] += 1
+            if not (hit and hit_major):
+                missed.append({"group": g, "scattered": r, "tier": tier,
+                               "partner": sorted(partners)[0], "partner_label": partner_label,
+                               "cluster": c, "same_cluster": bool(hit),
+                               "majority_folder": bool(hit_major)})
+    missed.sort(key=lambda r: (r["same_cluster"], r["majority_folder"], r["scattered"]))
+    tiers = {}
+    for tier, cnt in per_tier.items():
+        n_t = int(cnt["links"])
+        tiers[tier] = {
+            "links": n_t,
+            "same_cluster": int(cnt["same_cluster"]),
+            "same_cluster_share": round(cnt["same_cluster"] / n_t, 4) if n_t else 0.0,
+            "majority_folder": int(cnt["majority_folder"]),
+            "majority_folder_share": round(cnt["majority_folder"] / n_t, 4) if n_t else 0.0,
+            "noise": int(cnt["noise"]),
+        }
+    return {
+        "available": True,
+        "groups": int(sum(1 for rels in groups.values()
+                          if any(r in truth.label_of for r in rels)
+                          and any(truth.unlabeled.get(r) in per_tier for r in rels))),
+        "links": links,
+        "same_cluster": same,
+        "same_cluster_share": round(same / links, 4) if links else 0.0,
+        "majority_folder": majority_hit,
+        "majority_folder_share": round(majority_hit / links, 4) if links else 0.0,
+        "scattered_noise": noise,
+        "scattered_noise_share": round(noise / links, 4) if links else 0.0,
+        "per_tier": tiers,
+        "missed": missed[:TOP * 4],
+        "missed_total": len(missed),
+    }
+
+
 # --------------------------------------------------------------- evaluate
 def evaluate(clustering, truth: Truth, catalog=None,
              photo_groups: dict[str, str] | None = None) -> dict:
@@ -267,6 +369,7 @@ def evaluate(clustering, truth: Truth, catalog=None,
         "split_budget": {},
         "truth_sets": [],
         "cross_folder": {},
+        "identity_links": {},
         "truth_meta": dict(truth.meta),
         "clustering_meta": dict(clustering.meta),
     }
@@ -334,6 +437,7 @@ def evaluate(clustering, truth: Truth, catalog=None,
     result["over_merges"] = over[:TOP]
 
     result["cross_folder"] = _cross_folder(clustering, truth)
+    result["identity_links"] = photo_identity_links(clustering, truth, photo_groups)
     return result
 
 
@@ -382,6 +486,14 @@ def write_reports(result: dict, folder: str) -> list[str]:
                 "unlabeled_attached", "unlabeled_per_labelled", "dominant_set"])
     files.append(cp)
 
+    il = result.get("identity_links", {})
+    if il.get("available"):
+        ip = os.path.join(folder, "identity_links_missed.csv")
+        _write_csv(ip, il.get("missed", []),
+                   ["group", "scattered", "tier", "partner", "partner_label",
+                    "cluster", "same_cluster", "majority_folder"])
+        files.append(ip)
+
     tpath = os.path.join(folder, "summary.txt")
     with open(tpath, "w", encoding="utf-8") as f:
         f.write(summary_text(result))
@@ -409,6 +521,14 @@ def summary_text(result: dict) -> str:
         f"labelled and unlabelled; "
         f"{result.get('cross_folder', {}).get('unlabeled_attached_to_labelled', 0)} unlabelled attached",
     ]
+    il = result.get("identity_links", {})
+    if il.get("available"):
+        lines.append(
+            f"identity links: {il.get('links', 0)} scattered copies with a user-folder partner; "
+            f"same cluster {il.get('same_cluster_share', 0):.1%} "
+            f"({il.get('same_cluster', 0)}), majority folder "
+            f"{il.get('majority_folder_share', 0):.1%} ({il.get('majority_folder', 0)}), "
+            f"noise {il.get('scattered_noise_share', 0):.1%}")
     outside = result.get("labelled_outside_input", 0)
     if outside:
         lines.append(f"labelled images outside the clustering input: {outside}")

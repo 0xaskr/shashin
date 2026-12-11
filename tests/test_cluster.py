@@ -255,6 +255,40 @@ def test_identity_versions_never_split_and_count_once(tmp_path):
     assert cl.assign[rels[0]] == cl.assign[rels[1]] >= 0
 
 
+# --------------------------------------------------------------- fused sets
+def _tiny(paths, vectors, ok=None, meta=None):
+    return EmbeddingSet(np.asarray(vectors, np.float32), paths,
+                        np.asarray(ok if ok is not None else [True] * len(paths), bool),
+                        meta or {})
+
+
+def test_fuse_sets_aligns_normalises_and_masks():
+    from shashin.cluster.fuse import fuse_sets, short_name
+    paths = ["A/x.jpg", "A/y.jpg", "B/z.jpg"]
+    e1 = _tiny(paths, [[1, 0], [0, 1], [1, 1]], [True, False, True],
+               {"backend": "one", "model": "m1"})
+    e2 = _tiny(paths[:2] + ["B/other.jpg"], [[0, 1], [1, 0], [1, 0]],
+               meta={"backend": "two", "model": "m2"})
+    fused = fuse_sets([e1, e2], name="fused-test")
+    assert fused.paths == paths[:2] and len(fused) == 2
+    assert fused.vectors.shape[1] == 4
+    assert np.allclose(np.linalg.norm(fused.vectors.astype(np.float32), axis=1), 1, atol=1e-3)
+    assert fused.ok.tolist() == [True, False]        # valid only where every component is
+    assert fused.meta["components"] == ["one", "two"] and fused.meta["dropped"] == 1
+    plain = fused.vectors[0].astype(np.float32)
+    heavy = fuse_sets([e1, e2], weights=[1, 3]).vectors[0].astype(np.float32)
+    assert not np.allclose(plain, heavy)             # weights change the direction
+    assert short_name(["dinov2", "siglip"]) == "ds"
+
+
+def test_fuse_drops_unshared_paths():
+    from shashin.cluster.fuse import fuse_sets
+    a = _tiny(["a/1.jpg", "a/2.jpg"], [[1, 0], [0, 1]])
+    b = _tiny(["a/2.jpg"], [[1, 0]])
+    fused = fuse_sets([a, b])
+    assert fused.paths == ["a/2.jpg"] and fused.meta["dropped"] == 1
+
+
 # --------------------------------------------------------------- CLI wiring
 def test_cli_registers_cluster_and_evaluate(tmp_path, capsys):
     from shashin.cli import build_parser, main
@@ -269,7 +303,8 @@ def test_cli_registers_cluster_and_evaluate(tmp_path, capsys):
     rows, vecs, _ = _blob_library()
     cfg, cat, emb = _library(rows, workdir=tmp_path / "work")
     cat.save(Catalog.default_path(cfg))
-    emb.save(EmbeddingSet.dir_for(cfg, "bench"))
+    blob_emb = EmbeddingSet(np.asarray(vecs, np.float32), emb.paths, emb.ok, {})
+    blob_emb.save(EmbeddingSet.dir_for(cfg, "bench"))
     toml = tmp_path / "shashin.toml"
     toml.write_text(f'library = "{tmp_path}/lib"\nworkdir = "{tmp_path}/work"\n', encoding="utf-8")
     assert main(["--config", str(toml), "cluster", "--embeddings", "bench", "--algo", "graph",
@@ -288,3 +323,13 @@ def test_cli_registers_cluster_and_evaluate(tmp_path, capsys):
     sweep = tmp_path / "work" / "eval" / "bench-graph" / "sweep.csv"
     assert sweep.is_file()
     assert len(list(csv.DictReader(sweep.open(encoding="utf-8")))) == 2
+    # fused sets: --fuse builds the set and clusters it; identical components keep the
+    # cosine structure, so the fused run finds the same three groups
+    emb2 = EmbeddingSet(blob_emb.vectors.copy(), blob_emb.paths, blob_emb.ok, {})
+    emb2.save(EmbeddingSet.dir_for(cfg, "bench-b"))
+    assert main(["--config", str(toml), "cluster", "--fuse", "bench,bench-b",
+                 "--fused-name", "fused-x", "--algo", "graph",
+                 "--set", "device=numpy", "--set", "knn=5", "--set", "min_similarity=0.5"]) == 0
+    assert (tmp_path / "work" / "embeddings" / "fused-x" / "vectors.npy").is_file()
+    fused_cl = Clustering.load(Clustering.dir_for(cfg, "fused-x-graph"))
+    assert len(fused_cl.clusters) == 3

@@ -4,16 +4,21 @@ The apply log is the only record of what happened, so undo walks it *backwards*
 and reverses every successfully applied op:
 
 * ``move`` / ``rename``  -> the file goes back from the logged destination to the
-  logged source, but only when the file is still there with the logged size and
-  the original place is free;
+  logged source;
+* ``rmdir`` -> the folder is created again (``mkdir``);
 * ``mkdir`` -> the created folder is left in place (shashin never deletes) and the
   log records that decision.
 
-Undo is conservative on purpose: if *any* op cannot be reversed safely (file
-missing, original place occupied, file changed since apply) an ``--apply`` undo
-refuses completely and changes nothing; a dry run lists exactly which ops are the
-problem. Undo appends its own records to the same log, so a second undo does not
-reverse an op twice.
+Readiness is decided *sequentially* on a simulated tree, starting from the disk
+and applying each reversal before checking the next entry. A version replacement,
+a rename chain or a swap cycle therefore resolves step by step, exactly as the
+apply run met it -- an earlier check against one frozen disk state would refuse a
+legitimate undo. When any entry is genuinely unsafe (the file is missing, its
+original place is occupied by a different file, or it changed since apply) an
+``--apply`` undo refuses completely and changes nothing; a dry run lists every
+problem. Undo appends its own records to the same log (with ``undo_of``), so a
+second undo never reverses an op twice. ``run``/``kinds`` select one apply run or
+one kind batch to reverse on its own.
 """
 from __future__ import annotations
 
@@ -25,9 +30,10 @@ from collections import Counter
 from dataclasses import dataclass, field
 
 from .. import paths as P
-from .apply import (DEFAULT_LOG_NAME, _exists, _inside_roots, _same_volume, abspath)
-from .model import LIB, QUAR
-from .simulate import AREAS, valid_rel, wpath
+from .apply import (DEFAULT_LOG_NAME, _exists, _guard, _inside_roots, _preflight,
+                    _execute_op, abspath)
+from .model import LIB, Op
+from .simulate import State, wpath
 
 DEFAULT_LOG = DEFAULT_LOG_NAME
 
@@ -47,6 +53,7 @@ class UndoEntry:
     reason: str = ""
     size: int = 0
     record: dict = field(default_factory=dict)
+    reverse_op: Op | None = field(default=None, repr=False)
 
     @property
     def ok(self) -> bool:
@@ -64,19 +71,23 @@ class UndoResult:
     error: str = ""
     log_path: str = ""
     executed: int = 0
+    run_id: str | None = None
 
     @property
     def unsafe(self) -> list[UndoEntry]:
         return [e for e in self.entries if e.status in ("unsafe", "error")]
 
     @property
+    def planned(self) -> int:
+        return sum(1 for e in self.entries if e.status in ("ready", "undone"))
+
+    @property
     def ok(self) -> bool:
-        if self.error:
+        if self.error or self.unsafe:
             return False
         if self.dry_run:
-            return not self.unsafe
-        return not self.unsafe and self.executed == sum(
-            1 for e in self.entries if e.record.get("op") != "mkdir")
+            return True
+        return self.executed == self.planned
 
     def counts(self) -> dict:
         return {"to_undo": len(self.entries),
@@ -85,6 +96,8 @@ class UndoResult:
     def to_text(self) -> str:
         head = "DRY-RUN (no files will change)" if self.dry_run else "UNDO"
         lines = [f"shashin undo: {head}", f"log: {self.log_path}"]
+        if self.run_id:
+            lines.append(f"run: {self.run_id}")
         if self.error:
             lines.append(f"refused: {self.error}")
             return "\n".join(lines) + "\n"
@@ -142,63 +155,90 @@ def _already_undone(records: list[dict]) -> Counter:
 
 
 # --------------------------------------------------------------------------- plan
-def _readiness(cfg, entry: UndoEntry) -> tuple[str, str]:
-    """('ready' | 'unsafe' | 'kept', reason) for reversing one recorded op."""
-    if entry.op == "mkdir":
-        return "kept", "created folder is left in place (shashin never deletes)"
-    if entry.op not in ("move", "rename"):
-        return "unsafe", f"unknown recorded op {entry.op!r}"
-    if not valid_rel(entry.src) or not valid_rel(entry.dst):
-        return "unsafe", (f"unsafe path in the log: {entry.src_area}:{entry.src!r} -> "
-                          f"{entry.dst_area}:{entry.dst!r}")
-    if entry.src_area not in AREAS or entry.dst_area not in AREAS:
-        return "unsafe", f"bad area in the log: {entry.src_area} -> {entry.dst_area}"
-    src_abs = abspath(cfg, entry.src_area, entry.src)
-    dst_abs = abspath(cfg, entry.dst_area, entry.dst)
-    if not _exists(dst_abs):
-        return "unsafe", f"file to restore is missing: {entry.dst_area}:{entry.dst}"
-    same = (entry.src_area == entry.dst_area and P.key(entry.src) == P.key(entry.dst))
-    if _exists(src_abs) and not same:
-        return "unsafe", f"original place is occupied: {entry.src_area}:{entry.src}"
-    if entry.size:
-        try:
-            now = os.path.getsize(wpath(dst_abs))
-        except OSError:
-            now = -1
-        if now != entry.size:
-            return "unsafe", (f"file changed since it was applied: size {now} != "
-                              f"{entry.size}")
-    return "ready", ""
+def _reverse_op(rec: dict) -> Op | None:
+    """The op that reverses one logged op; None means "leave in place" (mkdir)."""
+    op = str(rec.get("op", ""))
+    src_area = rec.get("src_area", LIB)
+    dst_area = rec.get("dst_area", LIB)
+    if op == "mkdir":
+        return None
+    if op == "rmdir":
+        return Op("mkdir", "", rec.get("src", ""), dst_area=src_area, role="dir")
+    if op not in ("move", "rename"):
+        raise ValueError(f"unknown recorded op {op!r}")
+    src, dst = rec.get("dst", ""), rec.get("src", "")
+    kind = "rename" if (src_area == dst_area
+                        and P.key(P.parent(src)) == P.key(P.parent(dst))) else "move"
+    role = str(rec.get("role", "media"))
+    size = rec.get("size")
+    return Op(kind, src, dst, src_area=dst_area, dst_area=src_area, role=role,
+              size=int(size) if size not in (None, 0) else None)
 
 
-def _do_undo(cfg, entry: UndoEntry) -> None:
-    """Move the file from the logged destination back to its source."""
-    src_abs = abspath(cfg, entry.src_area, entry.src)
-    dst_abs = abspath(cfg, entry.dst_area, entry.dst)
-    parent = os.path.dirname(src_abs)
-    if parent:
-        os.makedirs(wpath(parent), exist_ok=True)
-    if _same_volume(dst_abs, src_abs):
-        os.rename(wpath(dst_abs), wpath(src_abs))
-    else:
-        shutil.move(wpath(dst_abs), wpath(src_abs))
+def _entry_from_record(index: int, rec: dict) -> UndoEntry:
+    return UndoEntry(index=index, op=str(rec.get("op", "")), src=rec.get("src", ""),
+                     dst=rec.get("dst", ""),
+                     src_area=rec.get("src_area", LIB),
+                     dst_area=rec.get("dst_area", LIB),
+                     size=int(rec.get("size") or 0), record=rec)
+
+
+def _plan_entry(cfg, state: State, entry: UndoEntry) -> None:
+    """Decide readiness of one entry against the simulated tree and apply it."""
+    try:
+        rev = _reverse_op(entry.record)
+    except ValueError as exc:
+        entry.status, entry.reason = "unsafe", str(exc)
+        return
+    if rev is None:
+        entry.status = "kept"
+        entry.reason = "created folder is left in place (shashin never deletes)"
+        return
+    entry.reverse_op = rev
+    if entry.op not in ("mkdir", "rmdir") and entry.size:
+        current = state.file_entry(entry.dst_area, entry.dst)
+        if current is None:
+            entry.status = "unsafe"
+            entry.reason = f"file to restore is missing: {entry.dst_area}:{entry.dst}"
+            return
+        if current.size and current.size != entry.size:
+            entry.status = "unsafe"
+            entry.reason = (f"file changed since it was applied: size {current.size} "
+                            f"!= {entry.size}")
+            return
+    ok, why = state.apply(rev, kind=str(entry.record.get("kind", "")))
+    if not ok:
+        if why.startswith("destination exists"):
+            why = f"original place is occupied: {entry.src_area}:{entry.src}"
+        elif why == "source missing":
+            why = f"file to restore is missing: {entry.dst_area}:{entry.dst}"
+        entry.status, entry.reason = "unsafe", why
+        return
+    entry.status, entry.reason = "ready", ""
 
 
 def _undo_record(entry: UndoEntry, status: str, reason: str = "") -> dict:
+    orig = entry.record
     return {
+        "type": "undo",
         "time": dt.datetime.now().isoformat(timespec="seconds"),
+        "run_id": orig.get("run_id"),
+        "plan_sha256": orig.get("plan_sha256"),
         "status": status,
         "op": f"undo-{entry.op}",
         "src": entry.src,
         "src_area": entry.src_area,
         "dst": entry.dst,
         "dst_area": entry.dst_area,
+        "role": orig.get("role", "media"),
         "size": entry.size,
+        "why": orig.get("why"),
+        "keeper": orig.get("keeper"),
         "reason": reason,
         "undo_of": {"op": entry.op, "src": entry.src, "src_area": entry.src_area,
                     "dst": entry.dst, "dst_area": entry.dst_area,
-                    "action_id": entry.record.get("action_id", ""),
-                    "kind": entry.record.get("kind", "")},
+                    "action_id": orig.get("action_id", ""),
+                    "kind": orig.get("kind", "")},
     }
 
 
@@ -209,12 +249,18 @@ def _log_undo(fh, entry: UndoEntry, status: str, reason: str = "") -> None:
 
 
 # --------------------------------------------------------------------------- entry
-def undo(cfg, log_path: str | None = None, apply: bool = False) -> UndoResult:
-    """Reverse the ops recorded in ``log_path`` (dry run unless ``apply``)."""
+def undo(cfg, log_path: str | None = None, apply: bool = False,
+         run: str | None = None, kinds=None) -> UndoResult:
+    """Reverse the ops recorded in ``log_path`` (dry run unless ``apply``).
+
+    ``run`` restricts the reversal to one run id; ``kinds`` (comma string or
+    iterable) to one kind batch. Without either, every not-yet-undone ``ok``
+    record of the log is reversed.
+    """
     if log_path is None:
         log_path = os.path.join(cfg.work, "plan", DEFAULT_LOG)
     abs_log = os.path.abspath(os.path.expanduser(log_path))
-    result = UndoResult(dry_run=not apply, log_path=abs_log)
+    result = UndoResult(dry_run=not apply, log_path=abs_log, run_id=run)
     if _inside_roots(cfg, abs_log):
         result.error = f"refusing an apply log inside the library or quarantine: {abs_log}"
         return result
@@ -226,21 +272,26 @@ def undo(cfg, log_path: str | None = None, apply: bool = False) -> UndoResult:
     except (OSError, ValueError) as exc:
         result.error = f"cannot read the apply log: {exc}"
         return result
+    kinds_set = None
+    if kinds is not None:
+        items = kinds.split(",") if isinstance(kinds, str) else list(kinds)
+        kinds_set = {str(k).strip() for k in items if str(k).strip()}
     skip = _already_undone(records)
+    state = State.from_disk(cfg, with_size=True)
     for i in range(len(records) - 1, -1, -1):
         rec = records[i]
         if rec.get("status") != "ok":
+            continue
+        if run is not None and rec.get("run_id") != run:
+            continue
+        if kinds_set is not None and str(rec.get("kind", "")) not in kinds_set:
             continue
         key = _rec_key(rec)
         if skip.get(key, 0):
             skip[key] -= 1
             continue
-        entry = UndoEntry(index=i, op=str(rec.get("op", "")), src=rec.get("src", ""),
-                          dst=rec.get("dst", ""),
-                          src_area=rec.get("src_area", LIB),
-                          dst_area=rec.get("dst_area", LIB),
-                          size=int(rec.get("size") or 0), record=rec)
-        entry.status, entry.reason = _readiness(cfg, entry)
+        entry = _entry_from_record(i, rec)
+        _plan_entry(cfg, state, entry)
         result.entries.append(entry)
     if apply and result.unsafe:
         result.error = (f"refusing to undo: {len(result.unsafe)} of {len(result.entries)} "
@@ -255,14 +306,22 @@ def undo(cfg, log_path: str | None = None, apply: bool = False) -> UndoResult:
             if entry.status == "kept":
                 _log_undo(fh, entry, "kept", entry.reason)
                 continue
-            status, reason = _readiness(cfg, entry)
-            if status != "ready":
-                entry.status, entry.reason = status, reason
+            rev = entry.reverse_op
+            if rev is None:
+                entry.status = "error"
+                entry.reason = "no reverse op"
+                result.error = f"stopped at log line {entry.index + 1}: {entry.reason}"
+                _log_undo(fh, entry, "error", entry.reason)
+                break
+            reason = _guard(cfg, str(entry.record.get("kind", "")), rev) \
+                or _preflight(cfg, rev)
+            if reason:
+                entry.status, entry.reason = "error", reason
                 result.error = f"stopped at log line {entry.index + 1}: {reason}"
                 _log_undo(fh, entry, "error", reason)
                 break
             try:
-                _do_undo(cfg, entry)
+                _execute_op(rev, cfg)
             except (OSError, shutil.Error) as exc:
                 entry.status = "error"
                 entry.reason = f"{type(exc).__name__}: {exc}"

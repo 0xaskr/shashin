@@ -46,7 +46,14 @@ def _dump(path: str, data) -> str:
 
 
 def _final_str(sim, op) -> str:
-    """Where a file op ends: ``area:rel`` (directories: the folders of their files)."""
+    """Where a file op ends: ``area:rel`` (directories: the folders of their files).
+
+    Identity-based: the op's *origin* file is looked up in the simulation's
+    provenance and its final place is read from ``final_all``. A path-based lookup
+    (``final_of(op.src)``) would be wrong for a replacement, where the better file
+    takes the path of the copy it replaced: the path then belongs to the replaced
+    file (quarantined), not to the incoming one.
+    """
     if op.role == "dir":
         folders = set()
         for (_area, origin), (dst_area, dst_rel) in getattr(sim, "final_all", {}).items():
@@ -54,6 +61,16 @@ def _final_str(sim, op) -> str:
                 folders.add(P.parent(dst_rel))
         return ", ".join(f"{LIB}:{f}" for f in sorted(folders)[:MAX_OPS_PER_EXAMPLE]) or \
             f"{op.dst_area}:{op.dst}"
+    if sim is not None:
+        origin = None
+        try:
+            origin = sim.op_origin(op)
+        except Exception:  # noqa: BLE001 - older simulations have no provenance
+            origin = None
+        if origin is not None:
+            place = getattr(sim, "final_all", {}).get(origin)
+            if place is not None:
+                return f"{place[0]}:{place[1]}"
     place = sim.final_of(op.src) if sim is not None else None
     if place is not None:
         return f"{place[0]}:{place[1]}"

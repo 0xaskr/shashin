@@ -13,6 +13,11 @@ def add_parser(sub) -> None:
     p = sub.add_parser("cluster", help="cluster one embedding set into photo sets")
     p.add_argument("--embeddings", metavar="NAME",
                    help="embedding set under <workdir>/embeddings/ (e.g. dinov2-448)")
+    p.add_argument("--fuse", metavar="NAMES",
+                   help="fuse these embedding sets (comma separated, e.g. dinov2,siglip) into "
+                        "one L2-normalised concatenation and cluster that instead")
+    p.add_argument("--fused-name", metavar="NAME",
+                   help="name of the created fused embedding set (default fused-<initials>)")
     p.add_argument("--algo", default="graph", help="clusterer name (default: graph)")
     p.add_argument("--name", metavar="OUT",
                    help="saved clustering name (default: <embeddings>-<algo>)")
@@ -114,23 +119,36 @@ def run(cfg, args) -> int:
         for name in sorted(available()):
             _print_options(name)
         return 0
-    if not args.embeddings:
-        print("cluster: --embeddings NAME is required (or --list)")
+    if not args.embeddings and not args.fuse:
+        print("cluster: --embeddings NAME or --fuse SETS is required (or --list)")
         return 2
     from ..catalog import Catalog
     from ..cluster.base import Clustering, get_clusterer
     from ..cluster.constraints import load_photo_groups
     from ..embed.base import EmbeddingSet
 
-    emb_dir = EmbeddingSet.dir_for(cfg, args.embeddings)
-    if not os.path.isdir(emb_dir):
-        print(f"cluster: no embedding set at {emb_dir}")
-        return 2
     if args.algo not in available():
         print(f"cluster: unknown algo {args.algo!r}; available: {', '.join(sorted(available()))}")
         return 2
+    if args.fuse:
+        from ..cluster.fuse import build_fused, short_name
+        names = [x.strip() for x in args.fuse.split(",") if x.strip()]
+        if len(names) < 2:
+            print("cluster: --fuse needs at least two embedding sets")
+            return 2
+        set_name = args.fused_name or f"fused-{short_name(names)}"
+        emb = build_fused(cfg, names, set_name)
+        emb_name = set_name
+        print(f"fused {', '.join(names)} -> {emb_name}: {len(emb)} images, "
+              f"dim {emb.meta.get('dim')}, {int(emb.ok.sum())} valid")
+    else:
+        emb_dir = EmbeddingSet.dir_for(cfg, args.embeddings)
+        if not os.path.isdir(emb_dir):
+            print(f"cluster: no embedding set at {emb_dir}")
+            return 2
+        emb = EmbeddingSet.load(emb_dir)
+        emb_name = args.embeddings
     cat = Catalog.load(Catalog.default_path(cfg))
-    emb = EmbeddingSet.load(emb_dir)
     cc = get_clusterer(cfg, args.algo)
     try:
         overrides = parse_overrides(args.set, cc.known_options())
@@ -141,12 +159,12 @@ def run(cfg, args) -> int:
     groups = load_photo_groups(cfg, cat)
 
     missing = sum(1 for p in emb.paths if cat.get(p) is None)
-    print(f"embeddings {args.embeddings}: {len(emb)} rows, {int(emb.ok.sum())} valid, "
+    print(f"embeddings {emb_name}: {len(emb)} rows, {int(emb.ok.sum())} valid, "
           f"{missing} not in catalog")
     print(f"algo {args.algo}: " + "  ".join(f"{k}={v!r}" for k, v in cc.params().items()))
     cl = cc.fit(emb, cat, groups)
 
-    out = args.name or f"{args.embeddings}-{args.algo}"
+    out = args.name or f"{emb_name}-{args.algo}"
     path = Clustering.dir_for(cfg, out)
     cl.save(path)
     m = cl.meta

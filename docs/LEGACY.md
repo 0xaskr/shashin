@@ -145,9 +145,10 @@ More probes (`survey_v3*.py`, `v3_probe*.py`) turned the review findings into ru
   identical `mdat` payload (only metadata differs).
 
 `out/v3/PLAN_SPEC.md` fixes the plan format and the post-plan invariants (conservation,
-sidecars, keeper rules, direction, completeness, order, names, summary numbers). The v3
-planner that would emit that plan was specified but never written; v2 is the last plan that
-was produced.
+sidecars, keeper rules, direction, completeness, order, names, summary numbers). The plan
+builder and invariants now live in `shashin.plan` (`builder.py`, `ops.py`, `simulate.py`,
+`review.py`); the legacy workspace itself never produced a v3 plan — v2 was the last plan
+produced there.
 
 ### 1.10 The three audits (ported to `shashin.audit`)
 
@@ -187,7 +188,7 @@ was produced.
 | video dimensions read wrong | `tkhd` layout depends on version: the body after version/flags is 20 B for v0 and 32 B for v1, then 16.16 width/height | read version/flags first, never assume a fixed offset |
 | 7zz extraction produced no media | an `-i!*.jpg` include filter matched nothing for entries under a folder ("No files to process") | extract the whole archive; keep stdin closed (`DEVNULL`) so 7zz cannot swallow the driver |
 | archives declared "not extracted" although identical images exist | matching by file name and size; re-compressed copies differ in size, and names lie | verify content (SSCD, geometric check), not names |
-| a contained archive almost quarantined | SSCD similarity 1.0 was reported as "pixel identical" although it is a score | `CONTAINED` requires byte equality (size + CRC32/hash); section 3 |
+| a contained archive almost quarantined | SSCD similarity 1.0 was reported as "pixel identical" although it is a score | `CONTAINED` requires byte equality of every non-directory member (size + CRC32/hash); junk list only; a nested archive makes it PARTIAL; section 3 |
 | quarantine would have moved labelled copies | digiKam pick/rating stayed with the dropped copy; one sidecar was shared by two media files | labels are not a version preference (owner decision) but are carried to the keeper; a shared sidecar is reported for manual splitting |
 | XMP sidecars separated from their image | renames and format fixes touched only media | a sidecar op always follows its media op with the same destination stem; format fix keeps the sidecar name |
 | two folders looked identical but were not | invisible private-use characters (e.g. a forbidden trailing space encoded as U+F028) and NFC/case differences | collision keys are NFC + casefold; mojibake/private-use names are decoded first and reported, never auto-deleted |
@@ -221,13 +222,17 @@ too, which is why they are not even pixel-identical. So the old
 report's "506 pixel identical" was the SSCD score >= 0.999, not a pixel comparison; the
 real pixel count is 356, and 292 members are re-encoded versions. Byte equality: 0 of 648.
 
-`shashin.audit` therefore defines **CONTAINED = every media member is byte-identical to a
-library file (same size and same CRC32 or content hash)**. The audit is the evidence for
-moving the archive's actual bytes into quarantine; a similarity score proves the same
-scene, not the same file, and a pixel match alone still leaves metadata-only differences.
-Under this rule the archive is PARTIAL and **must not be quarantined** — the plan's
-`archive-quarantine` batch may move 0 archives, not 1. A future content-based check may
-report "visually contained" as a weaker verdict, but it must never authorize quarantine.
+`shashin.audit` therefore defines **CONTAINED = every non-directory member, of any file
+type, is byte-identical to a library file (same size and same CRC32 or content hash)**.
+Only OS/packaging droppings on a small explicit junk list (`Thumbs.db`, `desktop.ini`,
+`.DS_Store`, `__MACOSX/`) are ignored, and a nested archive member makes the archive
+PARTIAL even when its bytes exist in the library, because its own content is not verified
+as files. The audit is the evidence for moving the archive's actual bytes into quarantine;
+a similarity score proves the same scene, not the same file, and a pixel match alone still
+leaves metadata-only differences. Under this rule the archive is PARTIAL and **must not be
+quarantined** — the plan's `archive-quarantine` batch may move 0 archives, not 1. A future
+content-based check may report "visually contained" as a weaker verdict, but it must never
+authorize quarantine.
 
 ## 4. Why the redesign
 
@@ -262,29 +267,30 @@ equality for archives, config regexes for adverts. They answer "may this file mo
 
 ## 5. Where each legacy script went
 
-Status at the time of this port (v0.1): `ported` = behaviour exists in a package module,
-`to port` = the module is planned/being written, `obsolete` = one-off investigation or
-environment glue with no place in the package. See `docs/ARCHITECTURE.md` for the packages.
+Status at hand-over of the port (2026-12-11, v0.1): `ported` = the behaviour exists in a
+package module, `to port` = still missing at hand-over, `obsolete` = one-off investigation
+or environment glue with no place in the package. See `docs/ARCHITECTURE.md` for the
+packages.
 
 | legacy script(s) | what it did | new module | status |
 |---|---|---|---|
 | `scan_images.py` | library walk, size/EXIF/perceptual hashes | `catalog.py`, `legacy.py` importer | ported |
 | `full_hash.py` | full blake2b for duplicate candidates | `hashing.py` | ported |
-| `analyze_stage1.py` | exact/near-duplicate clustering, folder profiles | `catalog.py`, `index.py`, `cluster/` | partly ported |
+| `analyze_stage1.py` | exact/near-duplicate clustering, folder profiles | `hashing.py`, `photos/`, `cluster/` | ported |
 | `embed_sscd.py`, `validate_sscd.py`, `validate_draft.py` | SSCD embeddings and their validation | `embed/backends/sscd.py`, `embed/images.py` | ported |
 | `cluster_photos.py` | blocked cosine search, photo clusters, album overlap | `index.py`, `cluster/` | ported |
 | `make_pairs.py`, `pair_classify.py` | candidate pairs, ORB+RANSAC verification | `photos/candidates.py`, `photos/verify.py`, `photos/groups.py` | ported |
 | `pair_sheets.py`, `v3_sheet.py` | contact sheets for humans | — (review aid) | obsolete |
 | `quality_probe.py`, `quality_wsl.py` | detail/upscale metrics, keeper ranking | `photos/quality.py` | ported |
-| `video_meta.py`, `video_near_dup.py`, `v3_video_frames.py` | MP4 atom metadata, `mdat` fingerprints, frame comparison | `video/` | to port |
-| `album_analysis.py`, `album_structure_v2.py`, `order_mismatches.py`, `inspect_order*.py`, `test_album_analysis.py` | composition/series detection, order evidence | `order.py` (+ tests) | to port |
-| `v3_order.py`, `v3_order_check.py`, `test_v3_core.py` | series-aware ordering and the capture-time gate | `order.py` (+ tests) | to port |
+| `video_meta.py`, `video_near_dup.py`, `v3_video_frames.py` | MP4 atom metadata, `mdat` fingerprints, frame comparison | `video/meta.py`, `video/dedup.py`, `video/frames.py` | ported |
+| `album_analysis.py`, `album_structure_v2.py`, `order_mismatches.py`, `inspect_order*.py`, `test_album_analysis.py` | composition/series detection, order evidence | `order.py` (+ tests) | ported |
+| `v3_order.py`, `v3_order_check.py`, `test_v3_core.py` | series-aware ordering and the capture-time gate | `order.py` (+ tests) | ported |
 | `v3_lib.py`, `v3_units.py`, `v3_units_check.py`, `v3_tier_check.py` | tiers, units, target rules | `tiers.py`, `decide.py` | ported |
-| `v3_name_fix.py`, `v3_naming_input.py` | mojibake decoding, English set labels | `naming.py` | to port |
-| `extract_labels.py`, `survey_xmp.py` | digiKam labels/ratings from XMP sidecars | XMP handling in `photos/`, `decide.py` | to port |
-| `build_plan.py`, `build_plan_v2.py`, `audit_plan.py`, `review_v2_plan*.py` | plan building, invariants, post-plan review | `plan/` (model, ops, simulate, review); planner to port | partly ported |
+| `v3_name_fix.py`, `v3_naming_input.py` | mojibake decoding, English set labels | `naming.py`, `commands/names.py` | ported |
+| `extract_labels.py`, `survey_xmp.py` | digiKam labels/ratings from XMP sidecars | sidecars travel with the plan; pick labels are not a version preference, so the importer was not needed | to port |
+| `build_plan.py`, `build_plan_v2.py`, `audit_plan.py`, `review_v2_plan*.py` | plan building, invariants, post-plan review | `plan/builder.py`, `plan/ops.py`, `plan/simulate.py`, `plan/review.py` | ported |
 | `apply_plan.py`, `undo_plan.py`, `test_apply_undo.py` | executor, undo, sandbox self-test | `plan/apply.py`, `plan/undo.py`, commands | ported |
 | `format_audit.py`, `archive_audit.py`, `archive_verify.py`, advert rule | extension vs container, archive redundancy, adverts | `audit.py`, `commands/audit.py` | ported |
-| `build_report.py`, `build_report_v2.py` | report generation | none (reports belong to commands/docs) | obsolete |
+| `build_report.py`, `build_report_v2.py` | report generation | `plan/report.py` (plan report data; the legacy prose report is not regenerated) | partly ported |
 | `survey_v3*.py`, `v3_probe*.py`, `v3_series*.py`, `v3_dt_probe.py`, `v3_misfiled.py`, `v3_frag_survey.py`, `inspect_digikam.py`, `dsh_doc_search.js` | one-off investigations whose findings are in this document | — | obsolete |
 | `wsl_*.sh` (22 files), `bootstrap_uv.py`, `out/run_quality.ps1` | WSL/GPU environment setup and run wrappers | — | obsolete |

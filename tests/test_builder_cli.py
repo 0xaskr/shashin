@@ -4,7 +4,8 @@ import csv
 import json
 import os
 
-from test_builder_lib import DL, UF, make_cat, make_cfg, make_clusters, make_groups
+from test_builder_lib import (DL, EX, UF, make_cat, make_cfg, make_clusters,
+                              make_groups)
 
 from shashin.catalog import Catalog
 from shashin.cluster.base import Clustering
@@ -22,11 +23,12 @@ def _args(**kw):
 
 
 def _workdir(tmp_path):
-    cfg = make_cfg(tmp_path)
+    cfg = make_cfg(tmp_path, exclude=[EX])
     os.makedirs(cfg.work, exist_ok=True)
     rows = {UF + "/1.jpg": {"hash": "u1"}, UF + "/2.jpg": {"hash": "u2"},
             UF + "/3.jpg": {"hash": "u3"},
-            DL + "/a1.jpg": {"hash": "u1"}, DL + "/a2.jpg": {"hash": "d2"}}
+            DL + "/a1.jpg": {"hash": "u1"}, DL + "/a2.jpg": {"hash": "d2"},
+            EX + "/ai.jpg": {"hash": "ai"}}
     cat = make_cat(cfg, rows)
     cat.save(Catalog.default_path(cfg))
     pg = make_groups({"g1": [UF + "/1.jpg", DL + "/a1.jpg"]})

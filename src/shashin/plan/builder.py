@@ -35,6 +35,7 @@ supply the order analysis directly.
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import unicodedata
 from collections import Counter, defaultdict
@@ -47,13 +48,11 @@ from ..tiers import C, D, RANK, U, X
 from .model import KINDS, LIB, QUAR, Action, Op, Plan, ReviewItem
 from .ops import (CollisionError, order_moves, quarantine_op, shared_sidecars,
                   with_sidecar)
+from .review import KEEP_ORDER                 # one source of truth for "keep order"
 from .simulate import State, simulate
 
 #: a bulk renamer's running prefix in front of a stem ("0424_CoserA_SetB_1")
 _PREFIX_RE = re.compile(r"^\d{2,5}[_\-\s.]+")
-#: order decisions that mean "keep the current order" (matches plan.review)
-KEEP_ORDER = frozenset({"", "keep", "kept", "gated", "review", "untouched", "none", "n/a",
-                        "ambiguous"})
 #: order decisions from `order.analyze` that mean the same
 KEEP_ANALYZE = frozenset({"review", "gated", "ambiguous"})
 _RESERVED = ({"CON", "PRN", "AUX", "NUL"}
@@ -69,6 +68,56 @@ QUAR_WHY = {
     "cleanup": "cleanup",
     "name-fix": "name-dup",
 }
+
+
+def _rmdir_supported() -> bool:
+    """True when ``plan.simulate`` can apply an ``rmdir`` op (planner M7)."""
+    try:
+        st = State()
+        st.add_dir(LIB, "shashin-probe", origin="shashin-probe")
+        ok, _reason = st.apply(Op("rmdir", "shashin-probe", "shashin-probe", role="dir"))
+        return bool(ok)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+#: cleanup may remove folders the plan emptied, once simulate/apply support ``rmdir``.
+#: ``SHASHIN_PLAN_RMDIR=1`` lets a developer force it on; it defaults off until then.
+RMDIR_ENABLED = (os.environ.get("SHASHIN_PLAN_RMDIR", "").strip().lower()
+                 in ("1", "true", "yes", "on")) or _rmdir_supported()
+
+
+def empty_folder_rmdirs(empty_folders: Iterable[str], emptying_units: Iterable[str],
+                        created: Iterable[str] = (), dir_op_sources: Iterable[str] = (),
+                        is_excluded: Callable[[str], bool] | None = None) -> list[Op]:
+    """``rmdir`` ops for the shells an absorb/relocate unit leaves behind.
+
+    ``empty_folders`` are the folders that hold no file at all in the simulated
+    final tree (parents that became empty are included by the caller). A folder is
+    removed only when it is inside an emptying unit or is an ancestor of one, it is
+    not a folder the plan created, it is not the source of a directory op, and it
+    is not excluded. Deepest first, so ``os.rmdir`` succeeds bottom-up.
+    """
+    def excluded(rel: str) -> bool:
+        try:
+            return bool(is_excluded and is_excluded(rel))
+        except Exception:  # noqa: BLE001
+            return True
+
+    units = [P.rel(u) for u in emptying_units if u]
+    created_keys = {P.key(c) for c in created if c}
+    dir_keys = {P.key(d) for d in dir_op_sources if d}
+    out: list[Op] = []
+    for folder in sorted({P.rel(f) for f in empty_folders if f}, key=lambda f: (-len(P.parts(f)), f)):
+        if not folder or P.key(folder) in created_keys or P.key(folder) in dir_keys:
+            continue
+        if excluded(folder):
+            continue
+        if not any(P.key(folder) == P.key(u) or P.is_under(folder, u) or P.is_under(u, folder)
+                   for u in units):
+            continue
+        out.append(Op("rmdir", folder, folder, role="dir"))
+    return out
 
 
 # --------------------------------------------------------------------------- small types
@@ -281,6 +330,8 @@ class _Builder:
         self.target_keys: set[str] = set()
         self.locations: dict[str, str] = {}      # extra created folder key -> rel
         self._sidecar_problems: list[dict] = []
+        self._sidecars_taken: set[str] = set()
+        self.video_twins: list[dict] = []
         self._review_seen: set[tuple] = set()
 
     # ------------------------------------------------------------------ review
@@ -612,11 +663,18 @@ class _Builder:
                 reason = ("byte-identical copy of " + P.name(keeper) if exact
                           else "redundant lower version; kept " + P.name(keeper))
                 self._add(kind, P.parent(rel), self._quarantine(rel, keeper), reason)
+                if kind == "version-merge" and self._is_uncertain(rel, keeper):
+                    self._mark_uncertain(kind, P.parent(rel), rel, keeper)
             for better in sorted(P.rel(r) for r in d.replace):
                 replaced_rel = P.rel(d.replace[better])
                 if better not in self.cat or replaced_rel not in self.cat:
                     continue
                 if not self._claim(replaced_rel, "version-merge"):
+                    continue
+                if not self._claim(better, "version-merge"):
+                    self._flag("duplicate-better-claimed", replaced_rel,
+                               f"the better version {better} is already used by another "
+                               f"action", "leave the copy in place for a human")
                     continue
                 # the better version takes the name (stem) of the copy it replaces
                 base = self.dup_keeper_by_key.get(P.key(P.parent(replaced_rel)),
@@ -625,14 +683,9 @@ class _Builder:
                 it = self._intent(
                     "version-merge", P.parent(replaced_rel),
                     f"better version replaces {P.name(replaced_rel)}; kept {P.name(better)}")
-                replaced_sc = self.cat.sidecar_of(replaced_rel)
-                better_sc = self.cat.sidecar_of(better)
-                # The review pairs every sidecar with its catalog stem, so both
-                # sidecars must follow their own media: the replaced copy's sidecar
-                # goes to quarantine with it and the incoming one travels to the
-                # target. (Keeping the owner's .xmp at the target stem would make
-                # the incoming one an orphan the review flags; its labels survive in
-                # the quarantine.)
+                if self._is_uncertain(better, replaced_rel):
+                    self._mark_uncertain("version-merge", P.parent(replaced_rel),
+                                         better, replaced_rel)
                 it.moves.append(self._quarantine(replaced_rel, better))
                 it.moves.append(_Move(src=better, dst=dst))
                 self.file_after[better] = dst
@@ -961,14 +1014,102 @@ class _Builder:
                 continue
             if not self._claim(rel, kind):
                 continue
-            dst = P.join(plan.folder, P.name(rel))
+            dst = self._video_dst(rel, plan.folder, kind)
+            if not dst:
+                continue                    # left in place (twin or reported collision)
             if self._too_long(dst):
                 self._flag("path-too-long", rel, f"video destination too long: {dst}",
                            "left in place")
-                self._claim(rel, "video-stays")
                 continue
             it.moves.append(_Move(src=rel, dst=dst))
             self.file_after[rel] = dst
+    def _video_label(self, rel: str) -> str:
+        """A short ASCII label from the video's source folder, for a rename prefix."""
+        parts = P.parts(P.parent(rel))
+        leaf = parts[-1] if parts else ""
+        return self._ascii_folder(leaf) if leaf else "video"
+
+    def _video_dst(self, rel: str, folder: str, kind: str) -> str:
+        """Destination for a set video; ``""`` means it stays where it is.
+
+        A name that is free (or whose occupant moves away) is kept. An occupant that
+        stays is classified: same size or same duration (+-1 s) is a *twin* the
+        dedup should probably have caught (recorded in ``video_twins``, video left in
+        place); anything else is a different video, so the incoming one is renamed
+        to ``<ascii source folder>_<name>`` (never ``_2``/``(1)`` suffixes).
+        """
+        name = P.name(P.rel(rel))
+        dst = P.join(folder, name)
+        occupant = self.cat.lookup(dst)
+        if occupant is None or occupant.rel in self.used or occupant.rel in self.departing:
+            return dst
+        src = self.cat.get(P.rel(rel))
+        occ = self.cat.get(occupant.rel)
+        if src is None or occ is None:
+            return dst
+        twin = ""
+        if occ.kind == "video":
+            if src.size and occ.size and src.size == occ.size:
+                twin = "same-size"
+            elif (src.duration and occ.duration
+                  and abs(src.duration - occ.duration) <= 1.0):
+                twin = "same-duration"
+        if twin:
+            self.video_twins.append({
+                "source": P.rel(rel), "target_folder": P.join(folder),
+                "occupant": occ.rel, "cause": twin,
+                "source_size": src.size, "occupant_size": occ.size,
+                "source_duration": round(src.duration, 3),
+                "occupant_duration": round(occ.duration, 3)})
+            return ""
+        label = self._video_label(P.rel(rel))
+        candidate = P.join(folder, f"{label}_{name}")
+        if self._too_long(candidate) or self.cat.lookup(candidate) is not None:
+            candidate = P.join(folder, self._safe_name(f"{label}_{P.stem(name)}")
+                               + P.suffix(name))
+        if self._too_long(candidate) or self.cat.lookup(candidate) is not None:
+            self._flag("video-name-collision", P.rel(rel),
+                       f"destination name {name!r} is taken by another video and no "
+                       f"safe rename is free", "left in place; resolve by hand")
+            return ""
+        self._flag("video-name-collision", P.rel(rel),
+                   f"destination name {name!r} is taken by a different video "
+                   f"({occ.rel!r}); renamed to {P.name(candidate)!r}",
+                   "the incoming video keeps its own name behind a folder label")
+        return candidate
+
+    def _is_uncertain(self, *rels: str) -> bool:
+        """PhotoGroups' optional ``confirm`` flag for an uncertain version rank."""
+        data = None
+        for name in ("confirm", "uncertain", "rank_confirm"):
+            data = getattr(self.groups, name, None) if self.groups is not None else None
+            if data is not None:
+                break
+        if not data:
+            return False
+        for rel in rels:
+            rel = P.rel(rel)
+            keys = [rel, _photo(self.groups, rel)]
+            if isinstance(data, dict):
+                if any(data.get(k) for k in keys):
+                    return True
+            else:
+                try:
+                    if any(k in data for k in keys):
+                        return True
+                except TypeError:  # noqa: BLE001 - odd truthy flag
+                    return False
+        return False
+
+    def _mark_uncertain(self, kind: str, folder: str, rel: str, keeper: str = "") -> None:
+        intent = self._intent_by_key.get((kind, P.rel(folder).casefold()))
+        if intent is None:
+            return
+        intent.severity = "confirm"
+        self._flag("uncertain-version-rank", rel,
+                   "the keeper ranking for this photograph is uncertain (PhotoGroups "
+                   "confirm flag)", "check this version by eye before applying")
+
     def _set_videos(self) -> None:
         """Attribute the videos of each source folder to the set it belongs to.
 
@@ -1015,9 +1156,11 @@ class _Builder:
                            "video would move from a user folder into a download/collection",
                            "left in place")
                 continue
-            dst = P.join(target_plan.folder, P.name(v.rel))
             if P.key(P.parent(v.rel)) == P.key(target_plan.folder):
                 continue
+            dst = self._video_dst(v.rel, target_plan.folder, "set-merge")
+            if not dst:
+                continue                    # left in place (twin or reported collision)
             if self._too_long(dst):
                 self._flag("path-too-long", v.rel, f"video destination too long: {dst}",
                            "left in place")
@@ -1425,13 +1568,19 @@ class _Builder:
     def _attach_sidecars(self, op: Op, sidecar_exts, kind: str = "") -> list[Op]:
         """The op plus its ``X.xmp``. The catalog knows the original sidecar; for a
         media file an earlier batch already moved, the simulated tree knows where the
-        sidecar is now. A sidecar shared by several media files is only moved when
-        all but one of those media files has already left."""
+        sidecar is now.
+
+        A sidecar shared by several media files of one stem can only follow one of
+        them: it follows the first media file the plan moves (the review only needs
+        *a* media file with the same stem in the same final folder), and it is moved
+        once.
+        """
         pair = with_sidecar(self.cat, op, problems=self._sidecar_problems,
                             sidecar_exts=sidecar_exts)
         if len(pair) > 1:
             for i, extra in enumerate(pair[1:], 1):
                 pair[i] = self._with_extra(extra, kind)
+                self._sidecars_taken.add(P.key(pair[i].src))
             return pair
         if op.op == "mkdir" or op.role in ("dir", "sidecar") \
                 or op.src_area != LIB:
@@ -1447,14 +1596,8 @@ class _Builder:
                     break
         except Exception:  # noqa: BLE001
             target = None
-        if target is None:
+        if target is None or P.key(target.rel) in self._sidecars_taken:
             return pair
-        stem = P.stem(op.src).casefold()
-        media = [e for e in entries
-                 if not e.is_dir and e.kind != "sidecar"
-                 and P.stem(e.rel).casefold() == stem]
-        if len(media) > 1:
-            return pair                     # still shared: leave it for a human
         dst_sc = P.join(P.parent(op.dst), P.stem(op.dst) + P.suffix(target.rel))
         if op.dst_area == LIB and P.rel(dst_sc) == P.rel(target.rel):
             return pair
@@ -1463,6 +1606,7 @@ class _Builder:
             else "move"
         side = Op(op_kind, target.rel, dst_sc, src_area=LIB,
                   dst_area=op.dst_area, role="sidecar")
+        self._sidecars_taken.add(P.key(target.rel))
         return pair + [self._with_extra(side, kind)]
 
     def _with_extra(self, op: Op, kind: str) -> Op:
@@ -1575,6 +1719,10 @@ class _Builder:
         plan.sort()
         self._self_heal(plan)
         sim = simulate(plan, self.cat)
+        if RMDIR_ENABLED and self._append_rmdirs(plan, sim):
+            plan.sort()
+            self._self_heal(plan)
+            sim = simulate(plan, self.cat)
         self._resolve_keepers(plan, sim)
         new_folders = sorted(e.rel for e in sim.state.entries.values()
                              if e.is_dir and e.area == LIB and e.origin is None)
@@ -1596,11 +1744,33 @@ class _Builder:
             "new_folders": new_folders,
             "empty_folders": empty_folders[:50],
             "notes": self.notes,
+            "video_name_twins": list(self.video_twins),
         }
         plan.meta.update(plan.counts())
         summary.update(plan.counts())
         summary["review_items"] = len(plan.review)
         summary["review_by_category"] = dict(Counter(r.category for r in plan.review))
+
+    def _append_rmdirs(self, plan: Plan, sim) -> bool:
+        """Append cleanup ``rmdir`` ops for the empty shells (planner M7)."""
+        created = {e.rel for e in sim.state.entries.values()
+                   if e.is_dir and e.area == LIB and e.origin is None}
+        units = self._units(sim, [])
+        emptying = [u["folder"] for u in units
+                    if u["mode"] in ("absorb", "relocate")]
+        if not emptying:
+            return False
+        dir_srcs = {op.src for action in plan.actions for op in action.ops
+                    if op.role == "dir" and op.op != "rmdir"}
+        ops = empty_folder_rmdirs(self._empty_folders(sim), emptying, created=created,
+                                  dir_op_sources=dir_srcs, is_excluded=self._excluded)
+        if not ops:
+            return False
+        plan.actions.append(Action(id="cleanup-rmdir-000001", kind="cleanup",
+                                   reason="remove the empty folders the plan emptied",
+                                   ops=list(ops), folder="", severity="auto",
+                                   data={"rmdir": len(ops)}))
+        return True
 
     def _self_heal(self, plan: Plan) -> None:
         """Simulate; drop any op the simulation refuses (never ship a refused op)."""

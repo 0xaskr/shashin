@@ -3,6 +3,7 @@
 Deliberately pytest-free: the same test modules also run under the plain Windows
 Python, where pytest is not installed (``scratch/planner/run_win_tests.py``).
 """
+import json
 import os
 import shutil
 import tempfile
@@ -13,6 +14,8 @@ from shashin.plan.model import Action, Op, Plan
 
 LIB = "lib"
 QUAR = "quar"
+
+AI = "CoserA/AI"          # a folder the config excludes; every sandbox has one
 
 
 def raisesthat(fn, exc, what=""):
@@ -38,17 +41,23 @@ def act(ident, kind, ops, reason="test reason", folder="", severity="auto", data
                   severity=severity, data=data or {})
 
 
-def mv(src, dst, src_area=LIB, dst_area=LIB, role="media", keeper=None):
+def mv(src, dst, src_area=LIB, dst_area=LIB, role="media", keeper=None, why=None,
+       size=None):
     return Op("move", src, dst, src_area=src_area, dst_area=dst_area, role=role,
-              keeper=keeper)
+              keeper=keeper, why=why, size=size)
 
 
-def rn(src, dst, role="media", keeper=None):
-    return Op("rename", src, dst, role=role, keeper=keeper)
+def rn(src, dst, role="media", keeper=None, why=None, size=None, tmp=False):
+    return Op("rename", src, dst, role=role, keeper=keeper, why=why, size=size,
+              tmp=tmp)
 
 
 def mkdir(dst, area=LIB):
     return Op("mkdir", "", dst, dst_area=area, role="dir")
+
+
+def rmdir(rel, area=LIB):
+    return Op("rmdir", rel, rel, src_area=area, dst_area=area, role="dir")
 
 
 def plan_of(actions, sort=False):
@@ -62,6 +71,48 @@ def counts_meta(plan):
     return dict(plan.counts())
 
 
+def plan_meta(plan, **extra):
+    """A plan_meta dict with correct counts and the supplied extra keys."""
+    meta = dict(plan.counts())
+    meta.update(extra)
+    return meta
+
+
+def write_ok_report(plan_dir: str, plan: Plan | None = None, ok: bool = True,
+                    failed=()) -> str:
+    """Write the review report apply expects; a fake one for executor tests.
+
+    ``failed`` lists invariant ids reported as FAIL (so the report is not ok).
+    The hash is the real sha256 over plan.jsonl + plan_meta.json.
+    """
+    from shashin.plan.review import plan_hash
+    plan_dir = os.path.abspath(plan_dir)
+    if plan is not None:
+        os.makedirs(plan_dir, exist_ok=True)
+        plan.save(plan_dir)
+    failed = list(failed)
+    checks = [{"id": cid, "title": "", "status": "fail", "detail": "", "counts": {},
+               "examples": []} for cid in failed]
+    doc = {"ok": bool(ok and not failed), "checks": checks,
+           "plan_sha256": plan_hash(plan_dir) or "",
+           "passed": 11 - len(failed), "failed": len(failed), "n/a": 0,
+           "checks_count": 11}
+    path = os.path.join(plan_dir, "review_report.json")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(doc, f, ensure_ascii=False, indent=1)
+    with open(os.path.join(plan_dir, "review_report.txt"), "w", encoding="utf-8") as f:
+        f.write("fake review report for an executor test\n")
+    return path
+
+
+def write_approvals(path: str, ids) -> str:
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("# actions the owner confirmed\n")
+        for i in ids:
+            f.write(f"{i}   # confirmed\n")
+    return path
+
+
 class Sandbox:
     """A throwaway library + quarantine + workdir under the system temp dir."""
 
@@ -73,6 +124,8 @@ class Sandbox:
         for d in (self.lib, self.quar, self.work):
             os.makedirs(d, exist_ok=True)
         self.cfg = Config(library=self.lib, quarantine=self.quar, workdir=self.work)
+        self.cfg.exclude = [AI]
+        self.write(f"{AI}/keep.jpg", b"protected")
 
     # -- paths
     def base(self, area=LIB):
@@ -80,6 +133,12 @@ class Sandbox:
 
     def path(self, rel, area=LIB):
         return os.path.join(self.base(area), *rel.replace("\\", "/").split("/"))
+
+    def plan_dir(self):
+        return os.path.join(self.work, "plan")
+
+    def log(self):
+        return os.path.join(self.plan_dir(), "apply_log.jsonl")
 
     # -- content
     def write(self, rel, data=None, area=LIB):
@@ -123,6 +182,20 @@ class Sandbox:
 
     def rels(self):
         return sorted(rel for (_area, rel) in self.files())
+
+    def catalog(self):
+        """Catalog of the files currently on disk (sizes and kinds from the config)."""
+        files = [MediaFile(rel=rel, size=len(data), kind=self.cfg.kind_of(rel))
+                 for (area, rel), data in self.files().items() if area == LIB]
+        return Catalog(files)
+
+    # -- apply gate
+    def approve(self, plan, ok=True, failed=(), **extra):
+        """Save the plan and a fake review report apply accepts."""
+        meta = dict(plan.meta or {})
+        meta.update(extra)
+        plan.meta = meta
+        return write_ok_report(self.plan_dir(), plan, ok=ok, failed=failed)
 
     def cleanup(self):
         shutil.rmtree(self.root, ignore_errors=True)

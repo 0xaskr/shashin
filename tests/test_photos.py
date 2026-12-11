@@ -18,8 +18,9 @@ from shashin.photos.base import PhotoGroups
 from shashin.photos.candidates import candidate_pairs
 from shashin.photos.groups import build_groups, crop_differs
 from shashin.photos.legacy_import import load_legacy_verdicts
-from shashin.photos.quality import fill_quality, measure
+from shashin.photos.quality import fill_quality, measure, truncation
 from shashin.photos.verify import Verdict, verify_pair
+from shashin.tiers import TierContext, Tiers
 
 
 # --------------------------------------------------------------- synthetic scenes
@@ -79,6 +80,8 @@ def images(tmp_path_factory) -> dict:
         [int(w * 0.3), int(h * 0.3), int(w * 0.75), int(h * 0.8)], fill=(30, 30, 30))
     save(edited, "edit.jpg", quality=95)
     save(_scene(99), "other.jpg", quality=95)
+    # lossless 90° rotation of the same pixels: the detail metric must not depend on it
+    save(base.transpose(Image.ROTATE_90), "rot90.png")
     return out
 
 
@@ -201,6 +204,17 @@ def _mf(rel, w=1000, h=1000, size=0, hash_=None, resid1=None, bpp=None):
 
 def _cat(files):
     return Catalog(files)
+
+
+SAME = Verdict(relation="same", extent="equal", scale=1.0)
+
+
+def _flip(v: Verdict) -> Verdict:
+    """The same verdict seen from the other side (a/b swapped, extent and scale flipped)."""
+    w = Verdict(**vars(v))
+    w.extent = {"a": "b", "b": "a"}.get(v.extent, v.extent)
+    w.scale = round(1.0 / v.scale, 4) if v.scale else v.scale
+    return w
 
 
 def test_groups_union_and_deterministic_ids():
@@ -408,13 +422,25 @@ def test_command_photos_from_legacy(tmp_path, images, capsys):
     assert "1 with >= 2 files" in out
     groups = work / "photos" / "groups.csv"
     assert groups.exists() and (work / "photos" / "kept_apart.csv").exists()
+    assert (work / "photos" / "kept_apart_conflicts.csv").exists()
     rows = list(csv.DictReader(open(groups, encoding="utf-8")))
     assert {r["rel"] for r in rows} == {"Set/a.png", "Set/b.jpg"}
     assert len({r["group"] for r in rows}) == 1
     assert sum(1 for r in rows if r["keeper"] == "1") == 1
+    # the round-2 columns: who ranked it, whether the keeper needs review, fingerprint
+    assert set(rows[0]) == {"rel", "group", "keeper", "rank", "ranked_by", "confirm",
+                            "fingerprint"}
+    keeper = next(r for r in rows if r["keeper"] == "1")
+    assert keeper["ranked_by"] == "keeper"
+    assert ":" in keeper["fingerprint"]              # "<size>:<blake2b or ''>"
+    saved = PhotoGroups.load(str(work / "photos"))
+    assert saved.fingerprint["Set/a.png"].startswith(
+        str(os.path.getsize(lib / "Set" / "a.png")) + ":")
+    assert saved.needs_confirm("Set/a.png") is False
     # --quality filled the missing metrics and saved the catalog
     cat = Catalog.load(str(work / "catalog.jsonl"))
     assert cat["Set/a.png"].extra.get("quality", {}).get("resid1")
+    assert cat["Set/a.png"].extra.get("truncated") == 0
 
 
 def test_command_photos_refuses_without_catalog(tmp_path, capsys):
@@ -424,6 +450,29 @@ def test_command_photos_refuses_without_catalog(tmp_path, capsys):
                         f'workdir = "{(tmp_path / "work").as_posix()}"\n', encoding="utf-8")
     assert main(["--config", str(cfg_toml), "photos", "--from-legacy"]) == 2
     assert "no catalog" in capsys.readouterr().out
+
+
+def test_command_photos_refuses_empty_or_wrong_exclude(tmp_path, capsys):
+    from shashin.cli import main
+
+    work = tmp_path / "work"
+    work.mkdir()
+    Catalog([MediaFile(rel="Set/a.png", kind="image", size=1)]).save(
+        str(work / "catalog.jsonl"))
+    cfg_toml = tmp_path / "c.toml"
+    cfg_toml.write_text(f'library = "{(tmp_path / "lib").as_posix()}"\n'
+                        f'quarantine = "{(tmp_path / "quar").as_posix()}"\n'
+                        f'workdir = "{work.as_posix()}"\n', encoding="utf-8")
+    # no exclude at all: the AI folder and the adverts would be grouped
+    assert main(["--config", str(cfg_toml), "photos", "--from-legacy"]) == 2
+    assert "'exclude' is empty" in capsys.readouterr().out
+    # a typo excludes nothing, so it must stop too
+    cfg_toml.write_text(f'library = "{(tmp_path / "lib").as_posix()}"\n'
+                        f'quarantine = "{(tmp_path / "quar").as_posix()}"\n'
+                        f'workdir = "{work.as_posix()}"\n'
+                        f'exclude = ["No such folder"]\n', encoding="utf-8")
+    assert main(["--config", str(cfg_toml), "photos", "--from-legacy"]) == 2
+    assert "match no folder" in capsys.readouterr().out
 
 
 def test_verify_many_relative_paths(tmp_path, images):
@@ -438,3 +487,202 @@ def test_verify_many_relative_paths(tmp_path, images):
     assert len(got) == 1
     a, b, v = got[0]
     assert (a, b) == ("S/base.png", "S/reenc95.jpg") and v.relation == "same"
+
+
+# --------------------------------------------------------------- round-2 findings
+def test_groups_skip_advert_images():
+    """P0: advert/QR images named by cfg.ad_patterns are never part of a photograph."""
+    cfg = Config(ad_patterns=[r"^ad_\d+\.jpg$"])
+    cat = _cat([_mf("S/ad_1704796400047.jpg"), _mf("S/real.jpg"), _mf("S/real2.jpg")])
+    stats = Counter()
+    v = [("S/ad_1704796400047.jpg", "S/real.jpg", SAME),
+         ("S/real.jpg", "S/real2.jpg", SAME)]
+    pg = build_groups(cfg, cat, v, stats=stats)
+    assert "S/ad_1704796400047.jpg" not in pg.group_of
+    assert pg.group_of["S/real.jpg"] == pg.group_of["S/real2.jpg"]
+    assert stats["advert_images"] == 1 and stats["advert_pairs"] == 1
+
+
+def test_edit_pair_cannot_be_joined_through_a_third_file():
+    """P1: a kept-apart edit pair is refused as a union and listed for review."""
+    cat = _cat([_mf("S/orig.jpg", 2000, 2000), _mf("S/retouched.jpg", 2000, 2000),
+                _mf("D/small.jpg", 1000, 1000)])
+    v = [("S/orig.jpg", "S/retouched.jpg", Verdict(relation="edit")),
+         ("S/orig.jpg", "D/small.jpg", Verdict(relation="same", extent="equal", scale=2.0)),
+         ("S/retouched.jpg", "D/small.jpg",
+          Verdict(relation="same", extent="equal", scale=2.0))]
+    stats = Counter()
+    pg = build_groups(Config(), cat, v, stats=stats)
+    # the two `same` edges cannot both be accepted: the second would join the edit pair
+    assert pg.group_of["S/orig.jpg"] == pg.group_of["D/small.jpg"]
+    assert pg.group_of["S/retouched.jpg"] != pg.group_of["S/orig.jpg"]
+    assert stats["refused_unions"] == 1
+    assert len(pg.conflicts) == 1
+    assert pg.conflicts[0]["relation"] == "edit"
+    assert "would join the kept-apart edit pair" in pg.conflicts[0]["why"]
+    # the edit pair is still listed, and no kept-apart pair is in one group any more
+    assert any(r["relation"] == "edit" for r in pg.kept_apart)
+    for row in pg.kept_apart:
+        assert pg.group_of.get(row["a"]) != pg.group_of.get(row["b"])
+
+
+def test_crop_kept_apart_cannot_be_joined_through_a_reencode():
+    """P1/P4: the crop rule survives a re-encode of the tighter frame."""
+    cat = _cat([_mf("S/full.jpg", 1000, 1000), _mf("S/tight.jpg", 2000, 2000),
+                _mf("D/tight_small.jpg", 900, 900)])
+    v = [("S/full.jpg", "S/tight.jpg", Verdict(relation="same", extent="a", scale=0.5)),
+         ("S/full.jpg", "D/tight_small.jpg", Verdict(relation="same", extent="a", scale=0.9)),
+         ("S/tight.jpg", "D/tight_small.jpg",
+          Verdict(relation="same", extent="equal", scale=2.2))]
+    stats = Counter()
+    pg = build_groups(Config(), cat, v, stats=stats)
+    assert stats["crop_kept_apart"] == 1 and stats["refused_unions"] == 1
+    assert pg.conflicts[0]["relation"] == "crop"
+    assert pg.group_of["S/full.jpg"] == pg.group_of["D/tight_small.jpg"]
+    assert pg.group_of["S/tight.jpg"] != pg.group_of["S/full.jpg"]
+    for row in pg.kept_apart:
+        assert pg.group_of.get(row["a"]) != pg.group_of.get(row["b"])
+
+
+def test_keeper_is_never_a_crop_of_another_member():
+    """P4: transitivity through framing classes, even when the crop pair was never compared."""
+    cat = _cat([_mf("S/a_full.jpg", 1500, 1500), _mf("S/b_crop.jpg", 1200, 1200),
+                _mf("D/c_crop_big.jpg", 1600, 1600, resid1=0.45)])
+    v = [("S/a_full.jpg", "S/b_crop.jpg", Verdict(relation="same", extent="a", scale=0.8)),
+         ("S/b_crop.jpg", "D/c_crop_big.jpg",
+          Verdict(relation="same", extent="equal", scale=0.75))]
+    pg = build_groups(Config(), cat, v)
+    g = pg.group_of["S/a_full.jpg"]
+    assert pg.keeper[g] == "S/a_full.jpg"              # not the bigger re-encode of the crop
+    assert pg.rank["D/c_crop_big.jpg"] > 0
+    assert pg.ranked_by["D/c_crop_big.jpg"] == "crop"
+
+
+def test_contradictory_framing_never_keeps_the_crop_side():
+    """P4: when a same-framing pair and a crop pair contradict each other, the crop side
+    still cannot be the keeper and the group is flagged for review."""
+    cat = _cat([_mf("S/a.jpg", 1200, 1200, bpp=1.0),
+                _mf("S/b.jpg", 1200, 1200, bpp=3.0),   # would win on bpp without the crop rule
+                _mf("S/c.jpg", 1000, 1000)])
+    v = [("S/a.jpg", "S/b.jpg", Verdict(relation="same", extent="a", scale=1.0)),
+         ("S/a.jpg", "S/c.jpg", SAME),
+         ("S/b.jpg", "S/c.jpg", SAME)]               # unions a, b, c into one framing class
+    stats = Counter()
+    pg = build_groups(Config(), cat, v, stats=stats)
+    g = pg.group_of["S/a.jpg"]
+    assert pg.keeper[g] == "S/a.jpg"
+    assert pg.ranked_by["S/b.jpg"] == "crop"
+    assert pg.needs_confirm("S/a.jpg")               # contradictory framing evidence
+    assert stats["framing_conflicts"] == 1
+
+
+def test_tier_breaks_an_exact_metric_tie():
+    """P2: a byte-identical tie goes to the better folder tier (U > D > C), not the path."""
+    cat = _cat([_mf("A collection/x.jpg", 1000, 1000, hash_="h"),
+                _mf("CoserA/Char_Work/x.jpg", 1000, 1000, hash_="h")])
+    plain = build_groups(Config(), cat, [])
+    assert plain.keeper[plain.group_of["CoserA/Char_Work/x.jpg"]] == "A collection/x.jpg"
+    tiers = Tiers(Config(), TierContext.from_catalog(cat))
+    ranked = build_groups(Config(), cat, [], tiers=tiers)
+    assert ranked.keeper[ranked.group_of["CoserA/Char_Work/x.jpg"]] == "CoserA/Char_Work/x.jpg"
+    assert ranked.ranked_by["A collection/x.jpg"] == "tier"
+    # byte-identical copies keep their hash fingerprint
+    assert ranked.fingerprint["CoserA/Char_Work/x.jpg"] == ranked.fingerprint["A collection/x.jpg"]
+
+
+def test_measure_is_orientation_invariant(images):
+    """P3: the same pixels rotated 90° losslessly give the same resid1, not 0.58-0.88x."""
+    orig = measure(images["base.png"])
+    rot = measure(images["rot90.png"])
+    assert orig["error"] == "" and rot["error"] == ""
+    ratio = rot["resid1"] / orig["resid1"]
+    assert 0.9 <= ratio <= 1.1
+
+
+def test_groups_flag_confirm_for_uncertain_keepers():
+    """P3: bigger demoted member, or detail ratio near the 0.80 gate -> confirm."""
+    cat = _cat([_mf("S/keep.jpg", 1000, 1000, resid1=0.60, bpp=2.0),
+                _mf("S/up.jpg", 3000, 3000, resid1=0.40, bpp=1.0)])
+    pg = build_groups(Config(), cat, [("S/keep.jpg", "S/up.jpg", SAME)])
+    g = pg.group_of["S/keep.jpg"]
+    assert pg.keeper[g] == "S/keep.jpg" and pg.needs_confirm("S/up.jpg")
+    near = _cat([_mf("S/a.jpg", 1000, 1000, resid1=0.60, bpp=2.0),
+                 _mf("S/b.jpg", 1000, 1000, resid1=0.48, bpp=2.0)])
+    pg2 = build_groups(Config(), near, [("S/a.jpg", "S/b.jpg", SAME)])
+    g2 = pg2.group_of["S/a.jpg"]
+    assert pg2.keeper[g2] == "S/a.jpg" and pg2.needs_confirm("S/a.jpg")
+    clean = _cat([_mf("S/a.jpg", 1000, 1000, resid1=0.60, bpp=2.0),
+                  _mf("S/b.jpg", 1000, 1000, resid1=0.55, bpp=1.0)])
+    pg3 = build_groups(Config(), clean, [("S/a.jpg", "S/b.jpg", SAME)])
+    assert not pg3.needs_confirm("S/a.jpg")
+
+
+def test_truncation_detects_cut_files(tmp_path, images):
+    """P6: a missing JPEG EOI / PNG IEND is recorded as a fact."""
+    assert truncation(images["reenc95.jpg"]) == 0
+    assert truncation(images["base.png"]) == 0
+    full = open(images["reenc95.jpg"], "rb").read()
+    cut = tmp_path / "cut.jpg"
+    cut.write_bytes(full[:int(len(full) * 0.95)])
+    assert truncation(str(cut)) == 1 and measure(str(cut))["truncated"] == 1
+    png = open(images["base.png"], "rb").read()
+    cutpng = tmp_path / "cut.png"
+    cutpng.write_bytes(png[:int(len(png) * 0.95)])
+    assert truncation(str(cutpng)) == 1 and measure(images["base.png"])["truncated"] == 0
+
+
+def test_truncated_file_is_never_the_keeper():
+    """P6: a cut-off file with more pixels loses to the complete copy and needs review."""
+    big = _mf("S/cut.jpg", 2400, 1600, resid1=0.90, bpp=2.0)
+    big.extra["truncated"] = 1
+    cat = _cat([big, _mf("S/small.jpg", 1200, 800, resid1=0.40, bpp=2.0)])
+    pg = build_groups(Config(), cat, [("S/cut.jpg", "S/small.jpg", SAME)])
+    g = pg.group_of["S/cut.jpg"]
+    assert pg.keeper[g] == "S/small.jpg"
+    assert pg.rank["S/cut.jpg"] == 1 and pg.ranked_by["S/cut.jpg"] == "truncated"
+    assert pg.needs_confirm("S/small.jpg")
+
+
+def test_missing_quality_metric_is_not_degraded():
+    """Minor: an unmeasured member must not be demoted for a metric it does not have."""
+    measured = _mf("S/measured.jpg", 1000, 1000, resid1=0.60, bpp=2.0)
+    unmeasured = _mf("S/unmeasured.jpg", 2000, 2000)      # no quality dict at all
+    pg = build_groups(Config(), _cat([measured, unmeasured]),
+                      [("S/measured.jpg", "S/unmeasured.jpg", SAME)])
+    g = pg.group_of["S/unmeasured.jpg"]
+    assert pg.keeper[g] == "S/unmeasured.jpg"
+    assert pg.rank["S/measured.jpg"] == 1
+    assert pg.ranked_by["S/measured.jpg"] == "pixels"
+
+
+def test_fingerprints_are_content_based(tmp_path):
+    """P5: size+BLAKE fingerprint survives a rename; ranked_by/confirm round-trip."""
+    cat = _cat([_mf("S/a.jpg", 100, 100, size=123, hash_="abc"),
+                _mf("S/b.jpg", 100, 100, size=123, hash_="abc")])
+    pg = build_groups(Config(), cat, [])
+    assert pg.fingerprint["S/a.jpg"] == pg.fingerprint["S/b.jpg"] == "123:abc"
+    pg.save(str(tmp_path))
+    back = PhotoGroups.load(str(tmp_path))
+    assert back.fingerprint == pg.fingerprint
+    assert back.ranked_by == pg.ranked_by and back.confirm == pg.confirm
+    assert back.conflicts == pg.conflicts
+
+
+def test_grouping_is_deterministic_under_order_and_orientation():
+    """P1: dedup/refusal results do not depend on verdict order or a/b orientation."""
+    cat = _cat([_mf("S/orig.jpg", 2000, 2000), _mf("S/retouched.jpg", 2000, 2000),
+                _mf("D/small.jpg", 1000, 1000), _mf("D/other.jpg", 1000, 1000)])
+    v = [("S/orig.jpg", "S/retouched.jpg", Verdict(relation="edit")),
+         ("S/orig.jpg", "D/small.jpg", SAME),
+         ("S/retouched.jpg", "D/small.jpg", SAME),
+         ("D/small.jpg", "D/other.jpg", SAME)]
+    a = build_groups(Config(), cat, v)
+    b = build_groups(Config(), cat, list(reversed(v)))
+    flipped = [(y, x, _flip(w)) for x, y, w in v]
+    c = build_groups(Config(), cat, flipped)
+    assert a.group_of == b.group_of == c.group_of
+    assert a.keeper == b.keeper == c.keeper
+    assert a.conflicts == b.conflicts == c.conflicts
+    assert len(a.conflicts) == 1
+
+

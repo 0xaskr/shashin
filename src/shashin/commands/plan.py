@@ -162,7 +162,13 @@ def _write_tables(plan, out_dir: str) -> list[str]:
     _write_rows(decision_path, ["folder", "decision"],
                 [{"folder": f, "decision": d}
                  for f, d in sorted((meta.get("order_decision") or {}).items())])
-    return [units_path, order_path, decision_path]
+    twins = [row for row in (meta.get("video_name_twins") or [])
+             if isinstance(row, dict)]
+    twins_path = os.path.join(out_dir, "video_name_twins.csv")
+    _write_rows(twins_path,
+                ["source", "target_folder", "occupant", "cause", "source_size",
+                 "occupant_size", "source_duration", "occupant_duration"], twins)
+    return [units_path, order_path, decision_path, twins_path]
 
 
 def _print_summary(plan, report, out_dir: str) -> None:
@@ -184,6 +190,14 @@ def _print_summary(plan, report, out_dir: str) -> None:
           f"{summary.get('folders_relocated', 0)} relocated, "
           f"{summary.get('empty_folders', 0)} left empty")
     print(f"review items: {len(plan.review)}")
+    twins = [r for r in ((plan.meta or {}).get("video_name_twins") or ())
+             if isinstance(r, dict)]
+    if twins:
+        by_cause: dict[str, int] = {}
+        for row in twins:
+            by_cause[row.get("cause", "?")] = by_cause.get(row.get("cause", "?"), 0) + 1
+        print(f"video name twins: {len(twins)} (" + ", ".join(
+            f"{k}: {v}" for k, v in sorted(by_cause.items())) + ")")
     by_cat: dict[str, int] = {}
     for item in plan.review:
         by_cat[item.category] = by_cat.get(item.category, 0) + 1
@@ -244,17 +258,10 @@ def run(cfg, args) -> int:
     from ..plan.simulate import simulate
     sim = simulate(plan, cat)
     meta = plan.meta or {}
-
-    def _decision(value) -> str:
-        if isinstance(value, dict):
-            return str(value.get("decision", ""))
-        return str(value or "")
-
-    order = {str(f): _decision(v) for f, v in (meta.get("order") or {}).items()}
     ctx = ReviewContext.from_cfg(
         cfg, plan, catalog=cat, groups=groups,
         units=list(meta.get("units") or []),
-        order=order,
+        order=meta.get("order") or {},
         series=list(meta.get("series") or []))
     report = review(ctx)
     txt, js = report.save(out_dir)

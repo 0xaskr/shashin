@@ -1,5 +1,5 @@
 """Reviewer findings on decide.py: B1 and M1-M8, each with a synthetic probe."""
-from test_builder_lib import (CO, CO2, DL, UF, UF2, decide, make_cat, make_cfg,
+from test_builder_lib import (CO, CO2, DL, EX, UF, UF2, decide, make_cat, make_cfg,
                               make_clusters, make_groups, make_tiers, order_fn,
                               review_ctx)
 
@@ -43,9 +43,11 @@ def test_b1_a_source_folder_follows_its_set_with_videos_and_leftovers(tmp_path):
     rows[DL + "/noise.jpg"] = {"hash": "n1"}
     rows[DL + "/clip.mp4"] = {"kind": "video", "size": 100}
     rows[DL + "/note.txt"] = {"kind": "other", "size": 3}
+    rows[EX + "/ai.jpg"] = {"hash": "ai"}
     clusters = {0: [UF + "/a.jpg", UF + "/b.jpg", UF + "/c.jpg"]
                 + [f"{DL}/d{i}.jpg" for i in range(1, 10)]}
-    cfg, cat, tiers, pg, dec, cl = _setup(tmp_path, rows, clusters=clusters)
+    cfg, cat, tiers, pg, dec, cl = _setup(tmp_path, rows, clusters=clusters,
+                                          exclude=(EX,))
     assert len(dec.sets) == 1
     d = dec.sets[0]
     assert d.target == UF and d.target_mode == "user"
@@ -281,3 +283,6 @@ def test_m8_a_folder_split_between_targets_does_not_move(tmp_path):
     assert "folder-split-by-clustering" in [r["category"] for r in dec.review]
     all_bring = {r for d in dec.sets for r in list(d.bring) + list(d.replace)}
     assert not any(r.startswith(DL + "/") for r in all_bring)
+    # "none of its files move" includes quarantine: no redundant copy of that folder
+    all_redundant = {r for d in list(dec.sets) + list(dec.loose) for r in d.redundant}
+    assert not any(r.startswith(DL + "/") for r in all_redundant)

@@ -12,6 +12,10 @@ name hides the fact that two different files wanted one name. Instead the ops ar
 * a destination occupied by a file that is *not* being moved is an error: the
   caller must not quietly rename around it.
 
+Ops built here keep the model's extra fields: a source that carries ``size`` /
+``why`` / ``keeper`` (or an existing ``Op``) keeps them through the ordering, so
+the executor can check the size and the log can record why a file was quarantined.
+
 ``with_sidecar`` pairs ``X.xmp`` with the media op for ``X`` (same folder, same
 stem, case-insensitive) so the sidecar always follows its image. A sidecar shared
 by several media files of one stem is reported through ``problems`` instead of
@@ -22,12 +26,27 @@ from __future__ import annotations
 from typing import Iterable, Sequence
 
 from .. import paths as P
+from ..paths import UnsafePath, check_rel
 from .model import LIB, QUAR, Op
-from .simulate import State, valid_rel
+from .simulate import State
 
 
 class CollisionError(RuntimeError):
     """A move list cannot be ordered without overwriting a file that stays."""
+
+
+def _check_src(rel: str) -> str:
+    try:
+        return check_rel(rel, strict=False)
+    except UnsafePath as exc:
+        raise CollisionError(f"bad source path: {exc}") from None
+
+
+def _check_dst(rel: str) -> str:
+    try:
+        return check_rel(rel, strict=True)
+    except UnsafePath as exc:
+        raise CollisionError(f"bad destination path: {exc}") from None
 
 
 def _norm(moves: Iterable) -> list[dict]:
@@ -39,21 +58,20 @@ def _norm(moves: Iterable) -> list[dict]:
             dst_area = m.dst_area
             role = m.role
             keeper = m.keeper
+            size = m.size
+            why = m.why
         else:
             if len(m) == 2:
                 (src, dst), src_area, dst_area = m, LIB, LIB
             elif len(m) == 4:
                 src, dst, src_area, dst_area = m
             else:
-                raise CollisionError(f"a move is (src, dst) or (src, dst, src_area, dst_area), got {m!r}")
-            role, keeper = None, None
-        if not valid_rel(src):
-            raise CollisionError(f"bad source path {src!r}")
-        if not valid_rel(dst):
-            raise CollisionError(f"bad destination path {dst!r}")
-        src, dst = P.rel(src), P.rel(dst)
+                raise CollisionError(
+                    f"a move is (src, dst) or (src, dst, src_area, dst_area), got {m!r}")
+            role, keeper, size, why = None, None, None, None
+        src, dst = _check_src(src), _check_dst(dst)
         out.append({"src": src, "dst": dst, "src_area": src_area, "dst_area": dst_area,
-                    "role": role, "keeper": keeper,
+                    "role": role, "keeper": keeper, "size": size, "why": why,
                     "src_key": (src_area, P.key(src)), "dst_key": (dst_area, P.key(dst))})
     return out
 
@@ -74,7 +92,8 @@ def _role(item: dict, sidecar_exts: Sequence[str]) -> str:
 def _make(item: dict, kind: str, src: str, dst: str, tmp: bool,
           sidecar_exts: Sequence[str]) -> Op:
     return Op(kind, src, dst, src_area=item["src_area"], dst_area=item["dst_area"],
-              role=_role(item, sidecar_exts), tmp=tmp, keeper=item["keeper"])
+              role=_role(item, sidecar_exts), tmp=tmp, keeper=item["keeper"],
+              size=item["size"], why=item["why"])
 
 
 def order_moves(moves: Iterable, state: State | None = None, *,
@@ -161,7 +180,8 @@ def order_moves(moves: Iterable, state: State | None = None, *,
             raise CollisionError("internal ordering error: unvisited chain")
         tmp = tmp_rel(it)
         out.append(Op("rename", it["src"], tmp, src_area=it["src_area"],
-                      dst_area=it["src_area"], role=_role(it, sidecar_exts), tmp=True))
+                      dst_area=it["src_area"], role=_role(it, sidecar_exts),
+                      tmp=True, size=it["size"], why=it["why"]))
         cur = dependent.get(i)
         while cur is not None and cur != i and not done[cur]:
             done[cur] = True
@@ -227,12 +247,13 @@ def with_sidecar(cat, op: Op, problems: list | None = None,
                  sidecar_exts: Sequence[str] = (".xmp",)) -> list[Op]:
     """The media op plus the op for its ``X.xmp`` sidecar, if any.
 
-    The sidecar gets the same destination stem as its media file. Ops on
-    directories, sidecars and quarantine sources are returned unchanged. A
-    sidecar shared by several media files of one stem is appended to ``problems``
-    and not moved (which media file owns it would be a guess).
+    The sidecar gets the same destination stem as its media file and, when the
+    media op quarantines, the same quarantine reason. Ops on directories,
+    sidecars and quarantine sources are returned unchanged. A sidecar shared by
+    several media files of one stem is appended to ``problems`` and not moved
+    (which media file owns it would be a guess).
     """
-    if op.op == "mkdir" or op.role in ("dir", "sidecar") or op.src_area != LIB:
+    if op.op in ("mkdir", "rmdir") or op.role in ("dir", "sidecar") or op.src_area != LIB:
         return [op]
     sc = _sidecar_of(cat, op.src)
     if sc is None:
@@ -254,20 +275,26 @@ def with_sidecar(cat, op: Op, problems: list | None = None,
         return [op]                              # media changed, sidecar name did not
     kind = "rename" if (op.dst_area == LIB and
                         P.key(P.parent(dst_sc)) == P.key(P.parent(sc.rel))) else "move"
+    size = int(getattr(sc, "size", 0) or 0) or None
+    why = op.why if op.dst_area == QUAR else None
     return [op, Op(kind, sc.rel, dst_sc, src_area=LIB, dst_area=op.dst_area,
-                   role="sidecar")]
+                   role="sidecar", size=size, why=why)]
 
 
-def quarantine_op(rel: str, keeper: str | None = None,
+def quarantine_op(rel: str, keeper: str | None = None, why: str | None = None,
+                  size: int | None = None,
                   sidecar_exts: Sequence[str] = (".xmp",)) -> Op:
     """Move one library file into the quarantine root, keeping its relative path.
 
     The mirror layout is what makes a restore (undo) and a human review simple:
-    ``A/B/x.jpg`` becomes ``<quarantine>/A/B/x.jpg``.
+    ``A/B/x.jpg`` becomes ``<quarantine>/A/B/x.jpg``. ``why`` is one of the model's
+    quarantine reasons and is copied into the apply log; ``size`` lets the
+    executor refuse if the file changed since the plan was built.
     """
-    r = P.rel(rel)
-    if not valid_rel(r):
-        raise CollisionError(f"bad quarantine path {r!r}")
+    r = _check_src(rel)
     role = "sidecar" if P.suffix(r) in sidecar_exts else "media"
+    keeper_rel = None
+    if keeper:
+        keeper_rel = _check_dst(keeper)
     return Op("move", r, r, src_area=LIB, dst_area=QUAR, role=role,
-              keeper=P.rel(keeper) if keeper else None)
+              keeper=keeper_rel, size=size, why=why)

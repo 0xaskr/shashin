@@ -9,6 +9,8 @@ Ops:
   move    src -> dst, any areas (lib->lib relocates, lib->quar quarantines)
   rename  same folder, same area (also used for directories by name-fix)
   mkdir   create an empty folder (rarely needed: move creates parents)
+  rmdir   remove a folder the plan has emptied (src == dst, role "dir", kind cleanup);
+          the executor uses os.rmdir, which fails on a non-empty folder
 
 Kinds are executed in batch order (``KINDS``); every batch assumes all earlier
 batches were applied, so a dry run simulates them in order.
@@ -38,6 +40,7 @@ LIB, QUAR = "lib", "quar"
 
 # Why a file goes to quarantine (Op.why). Required on every op with dst_area == quar.
 WHY = frozenset({"version", "dup-exact", "dup-video", "ad", "archive", "cleanup", "name-dup"})
+REQUIRE_WHY = True
 
 # Unit modes in Plan.meta["units"]:
 #   target    the folder stays and receives files
@@ -49,8 +52,10 @@ UNIT_MODES = ("target", "absorb", "relocate", "partial", "untouched")
 EMPTYING_MODES = frozenset({"absorb", "relocate"})
 
 # Kinds that may operate on directories (role "dir"): relocate moves a folder to a
-# new parent, name-fix renames one in place. Every other kind moves files only.
-DIR_OP_KINDS = frozenset({"relocate", "name-fix"})
+# new parent, name-fix renames one in place, cleanup removes folders the plan
+# emptied (rmdir, the only kind that may). Every other kind moves files only.
+DIR_OP_KINDS = frozenset({"relocate", "name-fix", "cleanup"})
+RMDIR_KINDS = frozenset({"cleanup"})
 
 # kind -> batch number. Order matters: duplicates leave first, so later batches
 # see fewer files; renames inside a folder come before moves into it; name fixes
@@ -87,7 +92,7 @@ class Op:
 
     def validate_shape(self) -> None:
         from ..paths import check_rel, parent
-        if self.op not in ("move", "rename", "mkdir"):
+        if self.op not in ("move", "rename", "mkdir", "rmdir"):
             raise ValueError(f"unknown op {self.op!r}")
         if self.src_area not in (LIB, QUAR) or self.dst_area not in (LIB, QUAR):
             raise ValueError("bad area")
@@ -95,6 +100,11 @@ class Op:
             raise ValueError("missing src")
         if not self.dst:
             raise ValueError("missing dst")
+        if self.op == "rmdir":
+            if self.src != self.dst or self.src_area != self.dst_area or self.role != "dir":
+                raise ValueError("rmdir needs src == dst, one area and role 'dir'")
+        elif self.dst_area == QUAR and self.why is None and REQUIRE_WHY:
+            raise ValueError("quarantine op without a reason (why)")
         if self.op != "mkdir":
             try:
                 check_rel(self.src, strict=False)

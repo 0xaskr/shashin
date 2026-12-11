@@ -10,7 +10,10 @@ A plan is only safe if it is valid *in order*: op N+1 sees the tree after op N.
 * a rename stays in one folder (and area); a directory rename moves its whole
   subtree;
 * missing parent directories are created implicitly (a move is enough to create a
-  folder); ``mkdir`` creates an empty one.
+  folder); ``mkdir`` creates an empty one and ``rmdir`` removes a folder the plan
+  emptied (refused unless it is empty in the simulated tree, mirroring os.rmdir);
+* ops that touch directories belong to ``DIR_OP_KINDS`` and ``rmdir`` belongs to
+  ``RMDIR_KINDS``; anything else is refused.
 
 The state is built from the catalog (read-only, no disk access) or from a
 read-only walk of the real roots for the executor's dry run. Nothing here touches
@@ -27,40 +30,23 @@ from dataclasses import dataclass, field
 from typing import Iterable, Iterator, NamedTuple
 
 from .. import paths as P
-from .model import LIB, QUAR, Op, Plan
+from ..paths import UnsafePath, check_rel
+from .model import (DIR_OP_KINDS, LIB, QUAR, RMDIR_KINDS, Op, Plan)
 
 AREAS = (LIB, QUAR)
 
-# Characters Win32 refuses in a file name; a plan path containing them can only
-# come from a bug, so refuse it instead of guessing how NTFS would mangle it.
-_BAD_CHARS = set('<>:"|?*')
-_TRAILING_BAD = (" ", ".")
-
 
 def valid_rel(relpath: str) -> bool:
-    """True for a safe library-relative path: no escaping, no drive, no ADS.
+    """Compatibility wrapper: True when ``check_rel`` accepts the path.
 
-    Rejecting ``..`` and absolute forms is a safety property: the executor builds
-    absolute paths with ``Root.abs``, so a ``..`` component would leave the root.
+    Kept for code written against the earlier helper; new code calls
+    ``shashin.paths.check_rel`` directly, which also rejects NTFS-unsafe names.
     """
-    raw = str(relpath)
-    if "\\" in raw or "\x00" in raw:
+    try:
+        check_rel(relpath, strict=False)
+        return True
+    except (UnsafePath, ValueError):
         return False
-    if raw.startswith("/"):
-        return False
-    if len(raw) > 1 and raw[1] == ":" and raw[0].isalpha():
-        return False
-    r = P.rel(raw)
-    if not r:
-        return False
-    for part in r.split("/"):
-        if part in ("", ".", ".."):
-            return False
-        if any(c in _BAD_CHARS or ord(c) < 32 or ord(c) == 127 for c in part):
-            return False
-        if part.endswith(_TRAILING_BAD):
-            return False
-    return True
 
 
 def wpath(path: str) -> str:
@@ -72,6 +58,17 @@ def wpath(path: str) -> str:
     if os.name == "nt" and not p.startswith("\\\\?\\"):
         return "\\\\?\\" + p
     return p
+
+
+def check_op_kind(kind: str, op: Op) -> str:
+    """Reasons an op is not allowed in an action of ``kind`` ('' when it is)."""
+    if op.op == "rmdir" and kind and kind not in RMDIR_KINDS:
+        return f"rmdir is only allowed in {sorted(RMDIR_KINDS)} (got {kind!r})"
+    if kind and op.role == "dir" and op.op in ("move", "rename") \
+            and kind not in DIR_OP_KINDS:
+        return (f"a directory op is not allowed in {kind!r}; "
+                f"allowed kinds: {sorted(DIR_OP_KINDS)}")
+    return ""
 
 
 @dataclass
@@ -106,7 +103,8 @@ class State:
     def __init__(self) -> None:
         self.entries: dict[tuple[str, str], Entry] = {}
         self.collisions: list[dict] = []   # two different names with one NTFS key
-        self.unreadable: list[str] = []    # paths a disk walk could not list
+        self.unreadable: list[str] = []    # paths a disk walk could not list / store
+        self.removed_dirs: list[str] = []  # folders an rmdir op removed
         self._by_folder: dict[str, dict[str, list[Entry]]] | None = None
 
     # ------------------------------------------------------------------ build
@@ -141,9 +139,11 @@ class State:
 
         Used by the executor: a dry run must see the tree exactly as apply will.
         A per-file ``stat`` is skipped unless ``with_size`` is set, because it
-        dominates the walk on a large library; the executor records the real size
-        when it executes a move. Missing roots are simply absent; an unreadable
-        directory is recorded in ``unreadable`` rather than aborting the walk.
+        dominates the walk on a large library; the executor asks for sizes when it
+        compares ``Op.size``. Missing roots are simply absent; a name that is not
+        NFC on disk is recorded in ``unreadable`` and left out of the state, so a
+        plan that spells it NFC is refused instead of missing on disk later. An
+        unreadable directory is recorded rather than aborting the whole walk.
         """
         st = cls()
         kind_of = kind_of or getattr(cfg, "kind_of", None) or (lambda r: "other")
@@ -166,17 +166,21 @@ class State:
             return
         with it:
             for de in it:
+                name = de.name
+                if P.nfc(name) != name:
+                    self.unreadable.append(f"{area}:{P.join(rel, name)} (not NFC)")
+                    continue
                 try:
                     is_dir = de.is_dir(follow_symlinks=False)
                 except OSError:
                     continue
-                child = P.join(rel, de.name)
+                child = P.join(rel, name)
                 if not valid_rel(child):
-                    self.unreadable.append(f"{area}:{child or de.name}")
+                    self.unreadable.append(f"{area}:{child}")
                     continue
                 if is_dir:
                     self.add_dir(area, child, origin=child, ensure=False)
-                    self._walk(area, child, wpath(os.path.join(absdir, de.name)),
+                    self._walk(area, child, wpath(os.path.join(absdir, name)),
                                kind_of, with_size)
                 else:
                     size = 0
@@ -294,8 +298,17 @@ class State:
             if not e.is_dir and (area is None or e.area == area):
                 yield e
 
+    def entries_under(self, area: str, folder: str) -> list[Entry]:
+        """Every entry strictly below ``folder`` (files and folders), same area."""
+        kf = P.key(folder)
+        out = [e for e in self.entries.values()
+               if e.area == area and P.key(e.rel).startswith(kf + "/")] if kf else \
+              [e for e in self.entries.values() if e.area == area and e.rel]
+        out.sort(key=lambda e: e.rel)
+        return out
+
     def by_folder(self, area: str | None = None) -> dict[str, list[Entry]]:
-        """Folder relay -> entries (files and dirs), built once and cached."""
+        """Folder key -> entries (files and dirs), built once and cached."""
         if self._by_folder is None:
             idx: dict[str, dict[str, list[Entry]]] = {a: {} for a in AREAS}
             for e in self.entries.values():
@@ -330,16 +343,25 @@ class State:
         return e.origin
 
     # ------------------------------------------------------------------ apply
-    def apply(self, op: Op) -> tuple[bool, str]:
-        """Apply one op to the simulated tree. (ok, reason); never raises."""
+    def apply(self, op: Op, kind: str = "") -> tuple[bool, str]:
+        """Apply one op to the simulated tree. ``(ok, reason)``; never raises.
+
+        ``kind`` is the action's kind; when given, rmdir/directory rules from the
+        model are enforced (they need the action, not just the op).
+        """
         try:
             op.validate_shape()
         except Exception as exc:  # noqa: BLE001 - report, do not crash the review
             return False, f"bad op shape: {exc}"
+        bad_kind = check_op_kind(kind, op)
+        if bad_kind:
+            return False, bad_kind
         if op.op == "mkdir":
             if not valid_rel(op.dst):
                 return False, "bad destination path"
-            return self._mkdir("", P.rel(op.dst), op.dst_area)
+            return self._mkdir(P.rel(op.dst), op.dst_area)
+        if op.op == "rmdir":
+            return self._rmdir(P.rel(op.src), op.src_area)
         if not valid_rel(op.src):
             return False, "bad source path"
         if not valid_rel(op.dst):
@@ -449,8 +471,8 @@ class State:
         self._invalidate()
         return True, ""
 
-    # -- mkdir ------------------------------------------------------------
-    def _mkdir(self, src: str, dst: str, dst_area: str) -> tuple[bool, str]:
+    # -- mkdir / rmdir ----------------------------------------------------
+    def _mkdir(self, dst: str, dst_area: str) -> tuple[bool, str]:
         if dst_area not in AREAS:
             return False, "bad area"
         if not dst:
@@ -467,6 +489,23 @@ class State:
         self.entries[(dst_area, P.key(dst))] = Entry(area=dst_area, rel=dst, is_dir=True,
                                                      origin=None)
         self._invalidate()
+        return True, ""
+
+    def _rmdir(self, rel: str, area: str) -> tuple[bool, str]:
+        if area not in AREAS:
+            return False, "bad area"
+        if not rel:
+            return False, "cannot rmdir the area root"
+        e = self.entries.get((area, P.key(rel)))
+        if e is None:
+            return False, "rmdir target missing"
+        if not e.is_dir:
+            return False, "rmdir target is not a directory"
+        children = self.entries_under(area, rel)
+        if children:
+            return False, f"rmdir of a non-empty folder ({len(children)} entries left)"
+        self._drop((area, P.key(rel)))
+        self.removed_dirs.append(rel)
         return True, ""
 
     # ------------------------------------------------------------------ misc
@@ -514,6 +553,9 @@ class SimResult:
         """(origin area, origin rel) of the file ``op`` moved, None for a dir op."""
         return self.provenance.get(id(op))
 
+    def removed_folders(self) -> list[str]:
+        return sorted(self.state.removed_dirs)
+
     def summary(self) -> dict:
         quarantined = sum(1 for a, _ in self.final.values() if a == QUAR)
         moved = sum(1 for r, (a, f) in self.final.items() if not (a == LIB and f == r))
@@ -528,6 +570,7 @@ class SimResult:
             "moved_or_renamed": moved,
             "unreadable": len(self.state.unreadable),
             "collisions": len(self.state.collisions),
+            "removed_folders": len(self.removed_folders()),
         }
 
 
@@ -557,11 +600,11 @@ def simulate(plan: Plan, cat=None, state: State | None = None,
     for action in plan.actions:
         for op in action.ops:
             origin = None
-            if op.op != "mkdir":
+            if op.op not in ("mkdir", "rmdir"):
                 entry = state.get(op.src_area, op.src)
                 if entry is not None and not entry.is_dir:
                     origin = (entry.origin_area or entry.area, entry.origin)
-            ok, reason = state.apply(op)
+            ok, reason = state.apply(op, kind=action.kind)
             if not ok:
                 sim.refused.append(Refusal(action.id, op, reason))
             elif origin is not None:

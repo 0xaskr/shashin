@@ -39,6 +39,7 @@ def make_cat(cfg, rows):
             size=int(extra.get("size", 1000)), hash=extra.get("hash", ""),
             taken=extra.get("taken", ""), width=int(extra.get("width", 1000)),
             height=int(extra.get("height", 1000)), mtime=0.0,
+            duration=float(extra.get("duration", 0.0)),
             camera=extra.get("camera", "")))
     return Catalog(files)
 
@@ -88,7 +89,7 @@ def review_ctx(cfg, plan, cat, groups, tiers=None):
     meta = plan.meta or {}
     return ReviewContext.from_cfg(cfg, plan, catalog=cat, groups=groups,
                                   units=list(meta.get("units") or []),
-                                  order=dict(meta.get("order") or {}),
+                                  order=meta.get("order") or {},
                                   series=list(meta.get("series") or []))
 
 

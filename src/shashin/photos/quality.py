@@ -13,14 +13,17 @@ A natively sampled image loses real detail in that round trip, so resid_1 is lar
 already-upscaled image has no detail above its true Nyquist, so the round trip returns
 almost the same pixels and resid_1 collapses.
 
+Round 2 correction: the residual is normalised by the gradient energy of **both** axes
+and the image is EXIF-transposed before the crop. The earlier validated script normalised
+by the vertical gradient only, so the same pixels stored 90° rotated gave a resid1 ratio
+down to 0.58 and identical content could be judged "degraded" by storage orientation.
+Averaging both axes makes the metric orientation-invariant while keeping its scale.
+
 Secondary signals: ``bpp`` (bits per pixel of the file), ``jpeg_q`` (estimated quality
 from the quantisation tables), ``blockiness`` (JPEG 8x8 grid energy), ``hf_ratio``
 (top-octave energy share), ``real_scale`` (lower bound on how much the file was
-enlarged; 1.0 = not detected).
-
-This is a faithful port of the earlier validated ``quality_probe.py``: the metric
-definitions, the centre-crop working window and the residual threshold are unchanged.
-Only the metrics the keeper ranking and the catalog use are kept.
+enlarged; 1.0 = not detected) and ``truncated`` (the file has no JPEG EOI / PNG IEND
+marker, so it was cut short and must never win as the best version).
 """
 from __future__ import annotations
 
@@ -28,16 +31,17 @@ import os
 from collections import Counter
 
 import numpy as np
-from PIL import Image, ImageFile
+from PIL import Image, ImageFile, ImageOps
 
 from .. import paths as P
 
-ImageFile.LOAD_TRUNCATED_IMAGES = True
+ImageFile.LOAD_TRUNCATED_IMAGES = True     # measure what is there; `truncated` reports it
 Image.MAX_IMAGE_PIXELS = None
 
 MAX_K = 3                 # probe 1/2, 1/4, 1/8
 CROP = 1024               # working window (centre crop, multiple of 8)
 RESID_THRESH = 0.30       # residual that marks where genuine detail stops
+TAIL = 1 << 16            # bytes read at the end of a file to look for its end marker
 
 # keys that live in MediaFile.extra["quality"] (same names as the earlier scan)
 QUALITY_KEYS = ("resid1", "resid2", "bpp", "real_scale", "jpeg_q", "blockiness", "hf_ratio")
@@ -104,12 +108,17 @@ def hf_ratio(a: np.ndarray, nb: int = 64) -> float:
 
 
 def roundtrip_residuals(a: np.ndarray, max_k: int = MAX_K) -> list[float]:
-    """resid_k for k = 1..max_k, normalised by the image's gradient energy."""
+    """resid_k for k = 1..max_k, normalised by the image's gradient energy.
+
+    The denominator averages the energy of both gradient axes, so a lossless 90°
+    rotation of the same pixels gives the same residual (review P3).
+    """
     im = Image.fromarray(a)
     n = a.shape[0]
     base = a.astype(np.float64)
+    gx = np.diff(base, axis=1)
     gy = np.diff(base, axis=0)
-    denom = float(np.sqrt((gy ** 2).mean())) or 1.0
+    denom = float(np.sqrt(((gx ** 2).mean() + (gy ** 2).mean()) / 2.0)) or 1.0
     out = []
     for k in range(1, max_k + 1):
         m = n >> k
@@ -148,10 +157,44 @@ def blockiness(a: np.ndarray) -> float:
     return round(float(on.mean() / off.mean()), 4)
 
 
+def truncation(path: str) -> int:
+    """1 when a JPEG has no EOI marker or a PNG has no IEND marker (file cut short).
+
+    The end marker is looked for in the last 64 KiB, so a missing marker means the
+    encoder never finished (or the file was truncated in a download). Files whose
+    signature is neither JPEG nor PNG are reported 0 (other formats are not checked).
+    """
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(8)
+            fh.seek(0, 2)
+            n = fh.tell()
+            fh.seek(max(0, n - TAIL))
+            tail = fh.read()
+    except OSError:
+        return 0                       # unreadable: `measure` records the decode error
+    if head[:3] == b"\xff\xd8\xff":     # JPEG
+        return 0 if b"\xff\xd9" in tail else 1
+    if head[:8] == b"\x89PNG\r\n\x1a\n":
+        return 0 if b"IEND" in tail else 1
+    return 0
+
+
+def is_truncated(f) -> bool:
+    """The truncation fact of a catalog file (extra["truncated"] or the quality dict)."""
+    if f is None:
+        return False
+    extra = f.extra or {}
+    if extra.get("truncated"):
+        return True
+    return as_float(extra.get("quality") or {}, "truncated") > 0
+
+
 def measure(path: str, crop: int = CROP, resid_thresh: float = RESID_THRESH) -> dict:
     """Measure one image file. Returns the quality keys plus size facts and ``error``."""
     row: dict = {k: "" for k in QUALITY_KEYS}
-    row.update({"width": 0, "height": 0, "size": 0, "error": ""})
+    row.update({"width": 0, "height": 0, "size": 0, "truncated": 0, "error": ""})
+    row["truncated"] = truncation(path)
     try:
         st = os.stat(path)
     except OSError as e:
@@ -165,7 +208,7 @@ def measure(path: str, crop: int = CROP, resid_thresh: float = RESID_THRESH) -> 
             row["jpeg_q"] = round(estimate_jpeg_quality(im), 1)
             # native-resolution decode is mandatory: pre-scaling would delete the
             # high-frequency evidence these metrics depend on
-            a_full = np.asarray(im.convert("L"))
+            a_full = np.asarray(ImageOps.exif_transpose(im).convert("L"))
         a = centre_crop(a_full, crop)
         if a.size and a.shape[0] >= 64:
             res = roundtrip_residuals(a)
@@ -240,6 +283,9 @@ def fill_quality(cfg, cat, rels, workers: int = 1, stats: Counter | None = None)
             continue
         if not f.width or not f.height:
             f.width, f.height = int(row["width"] or 0), int(row["height"] or 0)
+        f.extra["truncated"] = int(row.get("truncated") or 0)
+        if row["truncated"]:
+            stats["truncated"] += 1
         q = {k: row[k] for k in QUALITY_KEYS if row[k] not in (None, "")}
         if q:
             f.extra["quality"] = q
@@ -247,3 +293,38 @@ def fill_quality(cfg, cat, rels, workers: int = 1, stats: Counter | None = None)
         else:
             stats["no_metrics"] += 1
     return stats
+
+
+def fill_truncation(cfg, cat, rels, workers: int = 8, stats: Counter | None = None) -> Counter:
+    """Record the truncation fact for catalog images that do not have it yet.
+
+    Cheap (reads the last 64 KiB of each file, no decode). The fact is stored in
+    ``MediaFile.extra["truncated"]`` (0 or 1); a truncated file must never be chosen as
+    the keeper of a photograph. Returns ``checked``/``truncated``/``reused`` counts.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    stats = stats if stats is not None else Counter()
+    todo = []
+    for rel in rels:
+        f = cat.get(P.rel(rel))
+        if f is None or f.kind != "image":
+            continue
+        if "truncated" in (f.extra or {}):
+            stats["reused"] += 1
+            continue
+        todo.append(f)
+    if not todo:
+        return stats
+
+    def one(f):
+        return f, truncation(cfg.lib.abs(f.rel))
+
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+        rows = list(ex.map(one, todo))
+    for f, bad in rows:
+        f.extra["truncated"] = int(bad)
+        stats["checked"] += 1
+        stats["truncated"] += int(bad)
+    return stats
+

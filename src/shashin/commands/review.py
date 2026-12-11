@@ -109,7 +109,8 @@ def run(cfg, args) -> int:
     if units is None and isinstance(meta.get("units"), list):
         units = [dict(u) for u in meta["units"] if isinstance(u, dict)]
     if order is None and isinstance(meta.get("order"), dict):
-        order = {str(k): str(v) for k, v in meta["order"].items()}
+        # builder meta: {folder: {"decision", "series"}}; plan.review unwraps it
+        order = dict(meta["order"])
     if isinstance(meta.get("series"), list):
         series = [list(s) for s in meta["series"] if isinstance(s, (list, tuple))]
 

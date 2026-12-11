@@ -5,12 +5,18 @@ rename fix, an archive or an advert going to quarantine:
 
 * ``format_mismatches`` -- the extension lies about the container. A rename is
   the fix, but only when the real container is known; an unreadable or unknown
-  file is reported for a human and never renamed.
+  file is reported for a human and never renamed. A partial download
+  (``.part``, ``.crdownload``, ``.tmp``) is never renamed either.
 * ``audit_archives`` -- is an archive redundant? **CONTAINED** means *every*
-  media member is byte-identical to a library file: the same size and the same
-  CRC32 (read from the archive header; if a member has no CRC it is extracted
-  to ``<workdir>/audit/tmp`` and hashed). Only then may a plan quarantine the
-  archive.
+  non-directory member, of any file type, is byte-identical to a library file:
+  the same size and the same CRC32 (read from the archive header; if a member
+  has no CRC it is extracted to ``<workdir>/audit/tmp`` and hashed). Only then
+  may a plan quarantine the archive. A small explicit junk list (``Thumbs.db``,
+  ``desktop.ini``, ``.DS_Store``, ``__MACOSX/``) is ignored and counted. An
+  archive with a nested archive (``.zip``/``.rar``/``.7z`` member) or with an
+  unknown member whose bytes are not in the library is PARTIAL: the content of
+  a nested container is not verified as files, and an unmatched member of any
+  type may be the only copy of something.
 * ``advert_images`` -- advert / QR images named by ``cfg.ad_patterns``.
 
 Why byte equality and nothing weaker
@@ -68,6 +74,9 @@ ALLOWED_EXT: dict[str, set[str]] = {
     "PSD": {".psd"},
     "AVIF": {".avif"},
     "HEIC": {".heic", ".heif"},
+    # A generic HEIF brand is not enough to choose a name (AVIF shares it), so
+    # such a file is reported without a rename suggestion (no FIX_EXT entry).
+    "HEIF": {".heic", ".heif", ".avif", ".hif"},
     "MP4": {".mp4", ".m4v", ".mov"},
     "QUICKTIME": {".mov", ".mp4"},
     "AVI": {".avi"},
@@ -91,13 +100,25 @@ _UNKNOWN_CONTAINERS = {"UNKNOWN", "EMPTY", "UNREADABLE"}
 
 # Media extensions not covered by ``MediaCfg`` but seen in a library and worth
 # checking (a Photoshop document, an iPhone still, a partial download).
-_EXTRA_MEDIA_EXT = {".psd", ".avif", ".heic", ".heif", ".part"}
+_EXTRA_MEDIA_EXT = {".psd", ".avif", ".heic", ".heif", ".part", ".crdownload", ".tmp"}
+
+# A partial download keeps its own extension: renaming "photo.jpg.part" to
+# "photo.jpg" would publish a truncated image and make the name
+# "photo.jpg.jpg" (stem + fix extension).
+_PARTIAL_DOWNLOAD_EXT = {".part", ".crdownload", ".tmp"}
+
+# Members that belong to the operating system or the packaging tool, not to the
+# content. They are ignored for CONTAINED but counted and reported.
+_JUNK_BASENAMES = {"thumbs.db", "ehthumbs.db", "desktop.ini", ".ds_store"}
+_JUNK_DIR = "__macosx/"
 
 _SEVENZIP_DEFAULT = "~/shashin-env/bin/7zz"
 _SEVENZIP_ENV = "SHASHIN_7ZZ"
 _DUMMY_PASSWORD = "shashin-no-password"  # so 7zz never prompts; encrypted files stay unverified
 _KEY_LINE = re.compile(r"^([A-Za-z0-9 ]+?) = (.*)$")
-_PASSWORD_HINT = re.compile(r"(?i)password|encrypted|aes|can not open encrypted")
+# Anchored on whole words: the bare "aes" also matches a path such as
+# "Caesar.zip" in a 7zz error line and would mislabel an ERROR as ENCRYPTED.
+_PASSWORD_HINT = re.compile(r"(?i)\b(?:password|encrypted)\b")
 
 
 # ---------------------------------------------------------------- helpers
@@ -115,11 +136,38 @@ def _sevenzip_path(sevenzip: str | None = None) -> str:
         f"7zz not found ({cand!r}); install 7-Zip or set ${_SEVENZIP_ENV} to the binary")
 
 
+def _ftyp_container(head: bytes) -> str:
+    """Container of an ISO-BMFF file from its ``ftyp`` box.
+
+    The major brand alone is not enough: an AVIF file may carry the generic HEIF
+    major brand ``mif1`` with ``avif`` among its compatible brands, and a HEIF
+    sequence uses ``msf1``. The compatible brands decide. A file identified only
+    by a generic HEIF brand is ``HEIF``; it has no ``FIX_EXT`` entry, so it is
+    reported but never renamed on the brand alone.
+    """
+    size = int.from_bytes(head[0:4], "big") if len(head) >= 8 else 0
+    end = min(size if size >= 16 else len(head), len(head))
+    brands = {head[8:12]}
+    off = 16
+    while off + 4 <= end:
+        brands.add(head[off:off + 4])
+        off += 4
+    if brands & {b"avif", b"avis"}:
+        return "AVIF"
+    if brands & {b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis"}:
+        return "HEIC"
+    if brands & {b"mif1", b"msf1", b"mif2", b"heif"}:
+        return "HEIF"
+    if b"qt  " in brands:
+        return "QUICKTIME"
+    return "MP4"
+
+
 def sniff(path: str) -> str:
     """Identify a container from its leading bytes ('UNKNOWN'/'EMPTY'/'UNREADABLE')."""
     try:
         with open(path, "rb") as fh:
-            head = fh.read(32)
+            head = fh.read(64)  # enough for ftyp + several compatible brands
     except OSError:
         return "UNREADABLE"
     if head[:3] == b"\xff\xd8\xff":
@@ -137,12 +185,7 @@ def sniff(path: str) -> str:
     if head[:4] == b"8BPS":
         return "PSD"
     if head[4:8] == b"ftyp":
-        brand = head[8:12]
-        if brand in (b"avif", b"avis"):
-            return "AVIF"
-        if brand in (b"heic", b"heix", b"hevc", b"mif1"):
-            return "HEIC"
-        return "QUICKTIME" if brand == b"qt  " else "MP4"
+        return _ftyp_container(head)
     if head[:4] == b"RIFF" and head[8:12] == b"AVI ":
         return "AVI"
     if head[:4] == b"\x1a\x45\xdf\xa3":
@@ -164,8 +207,10 @@ def format_mismatches(cfg: Config, cat: Catalog) -> list[dict]:
     """Files whose extension disagrees with the real container.
 
     Returns ``[{rel, ext, sniffed, fix_ext}]``, sorted by path. ``fix_ext`` is
-    the extension a rename should give, or ``''`` when no rename is safe (the
-    container is unknown/empty/unreadable, or the file is a partial download).
+    the extension a rename should give, or ``''`` when no rename is safe: the
+    container is unknown/empty/unreadable, the identification rests on a generic
+    HEIF brand alone, or the file is a partial download (``.part``,
+    ``.crdownload``, ``.tmp``) that must not be published under a media name.
 
     Only files that claim to be media (or archives) are inspected, and folders
     in ``cfg.exclude`` are skipped.
@@ -179,10 +224,12 @@ def format_mismatches(cfg: Config, cat: Catalog) -> list[dict]:
         detected = sniff(cfg.lib.abs(f.rel))
         allowed = ALLOWED_EXT.get(detected)
         mismatch = detected in _UNKNOWN_CONTAINERS or (allowed is not None and f.ext not in allowed)
-        if mismatch:
-            out.append({"rel": f.rel, "ext": f.ext, "sniffed": detected,
-                        "fix_ext": "" if detected in _UNKNOWN_CONTAINERS
-                        else FIX_EXT.get(detected, "")})
+        if not mismatch:
+            continue
+        fix_ext = ""
+        if detected not in _UNKNOWN_CONTAINERS and f.ext not in _PARTIAL_DOWNLOAD_EXT:
+            fix_ext = FIX_EXT.get(detected, "")
+        out.append({"rel": f.rel, "ext": f.ext, "sniffed": detected, "fix_ext": fix_ext})
     return out
 
 
@@ -230,7 +277,14 @@ def list_archive(sevenzip: str, path: str, timeout: float = 600) -> tuple[list[d
     """List an archive read-only. Returns ``(entries, '')`` or ``(None, note)``.
 
     A dummy password is always supplied and stdin is closed, so an encrypted
-    archive can never turn the listing into an interactive prompt.
+    archive can never turn the listing into an interactive prompt. On failure
+    the whole *diagnostics* text is returned (whitespace-collapsed, truncated):
+    a header-encrypted archive reports "Cannot open encrypted archive. Wrong
+    password?" on stderr, after which 7zz only prints a summary such as
+    "Errors: 1". The stdout listing is not used for the diagnosis: it carries a
+    normal "Encrypted = -" field for every plain member and would mislabel a
+    merely truncated archive as encrypted. When 7zz prints no stderr at all, the
+    non-field lines of stdout are used instead.
     """
     try:
         proc = subprocess.run(
@@ -240,8 +294,12 @@ def list_archive(sevenzip: str, path: str, timeout: float = 600) -> tuple[list[d
         return None, f"{type(exc).__name__}: {exc}"
     text = proc.stdout.decode("utf-8", "replace")
     if proc.returncode not in (0, 1):
-        err = (proc.stderr.decode("utf-8", "replace") + "\n" + text).strip().splitlines()
-        return None, f"7zz rc={proc.returncode}: {err[-1] if err else ''}"
+        diagnostics = proc.stderr.decode("utf-8", "replace")
+        line = " ".join(diagnostics.split())
+        if not line:  # some 7zz builds report only a summary on stdout
+            plain = [ln for ln in text.splitlines() if " = " not in ln and ln.strip()]
+            line = " ".join(" ".join(plain).split())
+        return None, f"7zz rc={proc.returncode}: {line[:600]}"
     return _parse_listing(text), ""
 
 
@@ -325,39 +383,84 @@ def _count_matched(entries: Iterable[dict], by_size: dict[int, list[str]], cfg: 
     return matched
 
 
+def _entry_ext(path: str) -> str:
+    """Lower-case extension of an archive member path ('' when it has none)."""
+    return os.path.splitext(path.replace("\\", "/"))[1].lower()
+
+
+def _is_junk(path: str) -> bool:
+    """True for OS/packaging droppings, which are not archive content."""
+    p = path.replace("\\", "/").casefold()
+    base = p.rsplit("/", 1)[-1]
+    return (base in _JUNK_BASENAMES or p.startswith(_JUNK_DIR)
+            or ("/" + _JUNK_DIR) in p)
+
+
+def _short(text: str, limit: int = 400) -> str:
+    """Whitespace-collapsed, truncated text safe for a CSV/note field."""
+    return " ".join(text.split())[:limit]
+
+
 def _audit_one(cfg: Config, f: MediaFile, by_size: dict[int, list[str]], sevenzip: str,
-               media_exts: set[str], tmpdir: str, crc_cache: dict[str, str],
+               archive_exts: set[str], tmpdir: str, crc_cache: dict[str, str],
                hash_cache: dict[str, str]) -> dict:
     row = {"rel": f.rel, "status": "ERROR", "members": 0, "matched": 0,
-           "frac": 0.0, "size": f.size, "note": ""}
+           "frac": 0.0, "size": f.size, "junk": 0, "note": ""}
     archive_abs = cfg.lib.abs(f.rel)
     if not os.path.isfile(archive_abs):
         row["note"] = "archive file is missing"
         return row
     entries, note = list_archive(sevenzip, archive_abs)
     if entries is None:
-        row["status"] = "ENCRYPTED" if _PASSWORD_HINT.search(note) else "ERROR"
-        row["note"] = note[:300]
+        if _PASSWORD_HINT.search(note):
+            row["status"] = "ENCRYPTED"
+            row["note"] = _short("header encrypted or password-protected; contents unverified: "
+                                 + note)
+        else:
+            row["status"] = "ERROR"
+            row["note"] = _short(note)
         return row
-    media = [e for e in entries if os.path.splitext(e["path"])[1].lower() in media_exts]
-    row["members"] = len(media)
-    if not media:
+
+    junk = [e for e in entries if _is_junk(e["path"])]
+    members = [e for e in entries if not _is_junk(e["path"])]
+    row["junk"] = len(junk)
+    row["members"] = len(members)
+    junk_note = f"; {len(junk)} junk entries ignored" if junk else ""
+    if not members:
         row["status"] = "PARTIAL"
-        row["note"] = "archive holds no media entries"
+        row["note"] = "archive holds no content members" + junk_note
         return row
-    locked = [e for e in media if e["encrypted"]]
-    readable = [e for e in media if not e["encrypted"]]
+
+    locked = [e for e in members if e["encrypted"]]
+    readable = [e for e in members if not e["encrypted"]]
     matched = _count_matched(readable, by_size, cfg, sevenzip, archive_abs, tmpdir,
                              crc_cache, hash_cache)
     row["matched"] = matched
     if locked:
         row["status"] = "ENCRYPTED"
         row["frac"] = round(matched / len(readable), 4) if readable else 0.0
-        row["note"] = (f"{len(locked)} of {len(media)} media members are password-protected; "
-                       "contents unverified")
+        row["note"] = _short(f"{len(locked)} of {len(members)} members are password-protected; "
+                             "contents unverified" + junk_note)
+        return row
+
+    nested = [e for e in members if _entry_ext(e["path"]) in archive_exts]
+    if nested:
+        row["status"] = "PARTIAL"
+        row["frac"] = round(matched / len(members), 4)
+        row["note"] = _short(f"{len(nested)} nested archive member(s); container content is "
+                             "not verified as files" + junk_note)
+        return row
+
+    row["frac"] = round(matched / len(members), 4)
+    missing = len(members) - matched
+    if missing:
+        row["status"] = "PARTIAL"
+        row["note"] = _short(f"{missing} of {len(members)} members have no byte-identical "
+                             "library file" + junk_note)
     else:
-        row["status"] = "CONTAINED" if matched == len(media) else "PARTIAL"
-        row["frac"] = round(matched / len(media), 4)
+        row["status"] = "CONTAINED"
+        row["note"] = _short(f"all {len(members)} members byte-identical to library files"
+                             + junk_note)
     return row
 
 
@@ -367,22 +470,28 @@ def audit_archives(cfg: Config, cat: Catalog, sevenzip: str | None = None) -> li
     Returns one row per archive, sorted by path::
 
         {rel, status: CONTAINED|PARTIAL|ENCRYPTED|ERROR,
-         members, matched, frac, size, note}
+         members, matched, frac, size, junk, note}
 
-    ``members`` is the number of media entries (images and videos), ``matched``
-    the number of those with a byte-identical library file (same size and same
-    CRC32, or same content hash when the header carries no CRC), ``frac`` the
-    ratio. ``CONTAINED`` requires ``matched == members`` with at least one
-    member: **every** media member is already in the library. ``ENCRYPTED``
-    means the contents cannot be verified without the password, so the archive
-    is never contained. ``ERROR`` is a listing failure.
+    ``members`` is the number of non-directory, non-junk entries of **any**
+    extension. ``matched`` is how many of those have a byte-identical library
+    file (same size and same CRC32, or same content hash when the header carries
+    no CRC), against the whole catalog, not only media. ``junk`` counts ignored
+    OS/packaging droppings. ``CONTAINED`` requires ``matched == members`` with
+    at least one member, no password-protected member and no nested archive;
+    then **every** member is already in the library byte for byte. A nested
+    archive or an unmatched member of an unknown type is ``PARTIAL``: its
+    content is not verified. ``ENCRYPTED`` means the contents (or the member
+    names, for a header-encrypted archive) cannot be verified without the
+    password, so the archive is never contained. ``ERROR`` is a listing failure.
     """
     sevenzip = _sevenzip_path(sevenzip)
-    media_exts = set(cfg.media.image_exts) | set(cfg.media.video_exts)
+    archive_exts = set(cfg.media.archive_exts)
 
+    # Any catalog file can be the counterpart of an archive member: a RAW file,
+    # a sidecar or a text file in an archive must be provably present too.
     by_size: dict[int, list[str]] = defaultdict(list)
     for mf in cat:
-        if mf.kind in ("image", "video") and not _excluded(cfg, mf.rel):
+        if not _excluded(cfg, mf.rel):
             by_size[mf.size].append(mf.rel)
 
     archives = sorted((mf for mf in cat
@@ -395,7 +504,7 @@ def audit_archives(cfg: Config, cat: Catalog, sevenzip: str | None = None) -> li
     tmpdir = tempfile.mkdtemp(prefix="archives-", dir=os.path.join(cfg.work, "audit", "tmp"))
     try:
         for mf in archives:
-            rows.append(_audit_one(cfg, mf, by_size, sevenzip, media_exts, tmpdir,
+            rows.append(_audit_one(cfg, mf, by_size, sevenzip, archive_exts, tmpdir,
                                    crc_cache, hash_cache))
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)

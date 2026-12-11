@@ -95,6 +95,52 @@ def test_format_mismatch_unknown_container_has_no_rename(tmp_path):
     assert "fine.png" not in by_rel
 
 
+def _ftyp(major: bytes, compatible: tuple[bytes, ...]) -> bytes:
+    body = major + b"\x00\x00\x00\x00" + b"".join(compatible)
+    return (8 + len(body)).to_bytes(4, "big") + b"ftyp" + body + b"\x00" * 64
+
+
+def test_ftyp_compatible_brands_decide_avif_and_heif(tmp_path):
+    """A generic major brand is not enough: read the compatible brands."""
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    # AVIF with the generic HEIF major brand and "avif" among the compatible brands.
+    (lib / "pic.avif").write_bytes(_ftyp(b"mif1", (b"mif1", b"avif", b"miaf")))
+    # HEIF sequence with the "msf1" major brand: a .heic file, not an MP4.
+    (lib / "seq.heic").write_bytes(_ftyp(b"msf1", (b"msf1", b"hevc")))
+    cfg = _cfg(tmp_path, lib)
+
+    rows = audit.format_mismatches(cfg, _cat(cfg))
+
+    assert {r["rel"]: (r["sniffed"], r["fix_ext"]) for r in rows} == {}
+
+
+def test_ftyp_generic_heif_brand_is_not_renamed(tmp_path):
+    """A generic HEIF brand alone identifies no rename: AVIF shares it."""
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    (lib / "odd.jpg").write_bytes(_ftyp(b"mif1", (b"mif1", b"miaf")))
+    cfg = _cfg(tmp_path, lib)
+
+    rows = audit.format_mismatches(cfg, _cat(cfg))
+
+    assert [(r["rel"], r["sniffed"], r["fix_ext"]) for r in rows] == [("odd.jpg", "HEIF", "")]
+
+
+def test_partial_download_with_valid_header_is_never_renamed(tmp_path):
+    """photo.jpg.part must not become photo.jpg (and certainly not photo.jpg.jpg)."""
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    data = _jpeg_bytes()
+    (lib / "photo.jpg.part").write_bytes(data[: len(data) // 2])
+    cfg = _cfg(tmp_path, lib)
+
+    rows = audit.format_mismatches(cfg, _cat(cfg))
+
+    assert [(r["rel"], r["sniffed"], r["fix_ext"]) for r in rows] == [
+        ("photo.jpg.part", "JPEG", "")]
+
+
 def test_excluded_folders_never_appear(tmp_path):
     lib = tmp_path / "lib"
     (lib / "skip").mkdir(parents=True)
@@ -111,12 +157,12 @@ def test_excluded_folders_never_appear(tmp_path):
 def test_advert_images_follow_config_patterns(tmp_path):
     lib = tmp_path / "lib"
     lib.mkdir()
-    _jpg(lib / "banner_1704796400047.jpg")
+    _jpg(lib / "banner_1234567890123.jpg")
     _jpg(lib / "banner_not_a_timestamp.jpg")
     _jpg(lib / "photo.jpg")
     cfg = _cfg(tmp_path, lib, ad_patterns=[r"^banner_[0-9]{10,}\.jpg$"])
 
-    assert audit.advert_images(cfg, _cat(cfg)) == ["banner_1704796400047.jpg"]
+    assert audit.advert_images(cfg, _cat(cfg)) == ["banner_1234567890123.jpg"]
 
 
 # ---------------------------------------------------------------- archives
@@ -227,6 +273,157 @@ def test_encrypted_archive_is_reported_unverified(tmp_path):
 
 
 @needs_7zz
+def test_archive_counts_members_without_a_media_extension(tmp_path):
+    """Every non-directory member counts, not only images and videos (A1)."""
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    data = _jpeg_bytes()
+    (lib / "a.jpg").write_bytes(data)
+    inner = io.BytesIO()
+    with zipfile.ZipFile(inner, "w") as zi:
+        zi.writestr("bonus.jpg", _jpeg_bytes(color=(10, 10, 200)))
+    _make_zip(lib / "set.zip", {
+        "a.jpg": data,
+        "a.CR2": b"raw sensor data, the only copy",
+        "a.heic": b"heic only copy",
+        "a.psd": b"8BPS layered original",
+        "bonus.zip": inner.getvalue(),
+    })
+    cfg = _cfg(tmp_path, lib)
+    rows = audit.audit_archives(cfg, _cat(cfg))
+
+    assert rows[0]["status"] == "PARTIAL"
+    assert rows[0]["members"] == 5          # a.jpg + 3 unknown formats + the nested zip
+    assert rows[0]["matched"] == 1          # only a.jpg is byte-identical
+    assert rows[0]["junk"] == 0
+
+
+@needs_7zz
+def test_archive_nested_archive_prevents_contained(tmp_path):
+    """A nested container's content is not verified as files, even if its bytes match."""
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    jpg = _jpeg_bytes()
+    (lib / "a.jpg").write_bytes(jpg)
+    _make_zip(lib / "inner.zip", {"unique.jpg": _jpeg_bytes(color=(0, 0, 255))})
+    _make_zip(lib / "outer.zip", {
+        "a.jpg": jpg,
+        "bundle.zip": (lib / "inner.zip").read_bytes(),
+    })
+    cfg = _cfg(tmp_path, lib)
+
+    rows = {r["rel"]: r for r in audit.audit_archives(cfg, _cat(cfg))}
+
+    outer = rows["outer.zip"]
+    assert outer["members"] == 2
+    assert outer["matched"] == 2            # both bytes exist in the library ...
+    assert outer["status"] == "PARTIAL"     # ... but the nested content is unverified
+    assert "nested" in outer["note"]
+    assert rows["inner.zip"]["status"] == "PARTIAL"   # its unique jpg is not in the library
+
+
+@needs_7zz
+def test_archive_junk_members_are_ignored_and_counted(tmp_path):
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    jpg = _jpeg_bytes()
+    (lib / "a.jpg").write_bytes(jpg)
+    _make_zip(lib / "ok.zip", {
+        "a.jpg": jpg,
+        "Thumbs.db": b"junk",
+        "desktop.ini": b"[.ShellClassInfo]",
+        "__MACOSX/._a.jpg": b"appledouble",
+    })
+    cfg = _cfg(tmp_path, lib)
+    rows = audit.audit_archives(cfg, _cat(cfg))
+
+    assert rows[0]["status"] == "CONTAINED"
+    assert rows[0]["members"] == 1
+    assert rows[0]["matched"] == 1
+    assert rows[0]["junk"] == 3
+    assert "junk" in rows[0]["note"]
+
+
+@needs_7zz
+def test_archive_non_media_member_must_be_byte_identical(tmp_path):
+    """A text/sidecar member is content too: CONTAINED only if its bytes are in the library."""
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    jpg = _jpeg_bytes()
+    (lib / "a.jpg").write_bytes(jpg)
+    (lib / "notes.txt").write_text("readme of the set", encoding="utf-8")
+    _make_zip(lib / "bundle.zip", {
+        "a.jpg": jpg,
+        "notes.txt": (lib / "notes.txt").read_bytes(),
+    })
+    cfg = _cfg(tmp_path, lib)
+    rows = audit.audit_archives(cfg, _cat(cfg))
+
+    assert rows[0]["status"] == "CONTAINED"
+    assert rows[0]["members"] == 2
+    assert rows[0]["matched"] == 2
+
+
+@needs_7zz
+def test_header_encrypted_7z_is_encrypted(tmp_path):
+    """A header-encrypted archive hides even its member list; it must read ENCRYPTED (A2)."""
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    jpg = _jpeg_bytes()
+    (lib / "a.jpg").write_bytes(jpg)
+    proc = subprocess.run(
+        [audit._sevenzip_path(), "a", "-t7z", "-pSECRET", "-mhe=on",
+         str(lib / "locked.7z"), "a.jpg"],
+        cwd=str(lib), capture_output=True, stdin=subprocess.DEVNULL)
+    if proc.returncode != 0:
+        pytest.skip("this 7zz cannot create a header-encrypted 7z")
+    cfg = _cfg(tmp_path, lib)
+    rows = audit.audit_archives(cfg, _cat(cfg))
+
+    assert rows[0]["rel"] == "locked.7z"
+    assert rows[0]["status"] == "ENCRYPTED"
+    assert rows[0]["matched"] == 0
+    assert "encrypted" in rows[0]["note"].lower() or "password" in rows[0]["note"].lower()
+
+
+@needs_7zz
+def test_truncated_archive_is_error_not_encrypted(tmp_path):
+    """A truncated plain zip lists partially with rc 2; it must not read as encrypted."""
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    _jpg(lib / "a.jpg")
+    full = tmp_path / "full.zip"
+    _make_zip(full, {"a.jpg": (lib / "a.jpg").read_bytes()})
+    (lib / "cut.zip").write_bytes(full.read_bytes()[:60])
+    cfg = _cfg(tmp_path, lib)
+    rows = audit.audit_archives(cfg, _cat(cfg))
+
+    assert rows[0]["rel"] == "cut.zip"
+    assert rows[0]["status"] == "ERROR"
+    assert "encrypted" not in rows[0]["note"].lower()
+    assert "password" not in rows[0]["note"].lower()
+
+
+@needs_7zz
+def test_broken_archive_named_like_aes_stays_error(tmp_path):
+    """The password hint is anchored: a plain byte in a file name is not encryption."""
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    (lib / "Caesar.zip").write_bytes(b"not an archive at all")
+    cfg = _cfg(tmp_path, lib)
+    rows = audit.audit_archives(cfg, _cat(cfg))
+
+    assert rows[0]["rel"] == "Caesar.zip"
+    assert rows[0]["status"] == "ERROR"
+
+
+def test_password_hint_is_anchored_on_whole_words():
+    assert audit._PASSWORD_HINT.search("Cannot open encrypted archive. Wrong password?")
+    assert not audit._PASSWORD_HINT.search("7zz rc=2: cannot open Caesar.zip as archive")
+    assert not audit._PASSWORD_HINT.search("7zz rc=2: Errors: 1")
+
+
+@needs_7zz
 def test_member_without_header_crc_is_extracted_and_hashed(tmp_path):
     """The fallback path: a member with no CRC in the header is extracted to scratch."""
     lib = tmp_path / "lib"
@@ -263,7 +460,7 @@ def test_command_writes_csvs(tmp_path):
     lib = tmp_path / "lib"
     lib.mkdir()
     _png(lib / "pic.jpg")                                 # a mismatch
-    _jpg(lib / "banner_1704796400047.jpg")
+    _jpg(lib / "banner_1234567890123.jpg")
     work = tmp_path / "work"
     cfgfile = tmp_path / "shashin.toml"
     cfgfile.write_text(
@@ -282,4 +479,4 @@ def test_command_writes_csvs(tmp_path):
         ads = list(csv.DictReader(fh))
     assert [r["rel"] for r in formats] == ["pic.jpg"]
     assert formats[0]["fix_ext"] == ".png"
-    assert [r["rel"] for r in ads] == ["banner_1704796400047.jpg"]
+    assert [r["rel"] for r in ads] == ["banner_1234567890123.jpg"]

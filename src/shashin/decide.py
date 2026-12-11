@@ -643,8 +643,10 @@ class Decider:
                           "files are moved until the owner decides"})
         if not flagged:
             return
+        # "none of its files move" includes quarantine: a flagged folder keeps every
+        # copy where it is, so no other set may quarantine one of them either
         for d in list(sets) + list(loose):
-            for mapping in (d.bring, d.bring_media, d.replace):
+            for mapping in (d.bring, d.bring_media, d.replace, d.redundant):
                 for r in [r for r in mapping if P.key(P.parent(r)) in flagged]:
                     mapping.pop(r, None)
             self._recompute_sources(d)

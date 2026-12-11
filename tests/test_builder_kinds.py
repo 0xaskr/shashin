@@ -185,16 +185,23 @@ def test_cleanup_quarantines_leftovers_and_reports_empty_folders(tmp_path):
     rows = {UF + "/1.jpg": {"hash": "u1"}, UF + "/2.jpg": {"hash": "u2"},
             UF + "/3.jpg": {"hash": "u3"},
             DL + "/a.jpg": {"hash": "d"}, DL + "/readme.txt": {"kind": "other"},
-            DL + "/note.json": {"kind": "other"}}
+            DL + "/note.json": {"kind": "other"},
+            EX + "/ai.jpg": {"hash": "ai"}}
     clusters = {0: [UF + "/1.jpg", UF + "/2.jpg", UF + "/3.jpg", DL + "/a.jpg"]}
-    setup = _decide_setup(tmp_path, rows, clusters=clusters)
+    setup = _decide_setup(tmp_path, rows, clusters=clusters, exclude=(EX,))
     plan = _build(setup)
     sim = simulate(plan, setup[1])
     assert not sim.refused
     assert sim.final_of(DL + "/readme.txt")[0] == "quar"
     assert sim.final_of(DL + "/note.json")[0] == "quar"
-    assert plan.meta["summary"]["empty_folders"] >= 1
-    assert DL in plan.meta["empty_folders"]
+    # the emptied folder itself is removed by a cleanup rmdir op (deepest first)
+    rmdir = [op for a in plan.actions if a.kind == "cleanup"
+             for op in a.ops if op.op == "rmdir"]
+    assert DL in [op.src for op in rmdir]
+    dirs = {e.rel for e in sim.state.entries.values()
+            if e.is_dir and e.area == "lib"}
+    assert DL not in dirs
+    assert plan.meta["summary"]["empty_folders"] == 0
 
 
 def test_new_set_gets_an_ascii_folder(tmp_path):

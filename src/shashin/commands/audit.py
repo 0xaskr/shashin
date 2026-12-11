@@ -15,7 +15,7 @@ def add_parser(sub) -> None:
         "audit", help="read-only: extension vs container, redundant archives, advert images")
     p.add_argument("--formats", action="store_true", help="extension/container mismatches")
     p.add_argument("--archives", action="store_true",
-                   help="archives whose media content is already in the library (needs 7zz)")
+                   help="archives whose whole content is already in the library (needs 7zz)")
     p.add_argument("--ads", action="store_true", help="advert images named by cfg.ad_patterns")
     p.add_argument("--catalog", help="catalog path (default <workdir>/catalog.jsonl)")
     p.set_defaults(func=run)
@@ -66,7 +66,8 @@ def run(cfg, args) -> int:
             print(f"archives: skipped ({exc})")
             return 2
         out = os.path.join(outdir, "archives.csv")
-        _write_csv(out, ["rel", "status", "members", "matched", "frac", "size", "note"], rows)
+        _write_csv(out, ["rel", "status", "members", "matched", "frac", "size", "junk", "note"],
+                   rows)
         counts = Counter(r["status"] for r in rows)
         print(f"archives: {len(rows)} -> {out}")
         for status, n in sorted(counts.items()):
@@ -75,7 +76,7 @@ def run(cfg, args) -> int:
         if contained:
             gb = sum(r["size"] for r in contained) / 2**30
             print(f"  quarantine candidates: {len(contained)} archives, {gb:.2f} GiB "
-                  "(every media member byte-identical)")
+                  "(every member byte-identical)")
         partial = [r for r in rows if r["status"] == "PARTIAL"]
         if partial:
             print(f"  {len(partial)} archive(s) PARTIAL: keep them; similarity or pixel equality "

@@ -175,6 +175,34 @@ def test_reports_are_written(tmp_path):
     assert "B-cubed" in summary_text(res)
 
 
+def test_photo_identity_links_check(tmp_path):
+    cfg, cat, truth = _truth_case()
+    a = f"{CORE}/OutfitA"
+    b = f"{CORE}/OutfitB"
+    dl = f"{CORE}/Download [30P]"
+    # two verified photographs existing both in a user folder and as a download copy
+    groups = {f"{a}/0.jpg": "g1", f"{dl}/0.jpg": "g1",
+              f"{a}/1.jpg": "g2", f"{dl}/1.jpg": "g2"}
+    assign = {r: 0 for r in _all(a, 6)}
+    assign.update({r: 1 for r in _all(b, 6)})
+    assign.update({r: 2 for r in _all(dl, 3)[2:]})
+    assign[f"{dl}/0.jpg"] = 0          # copy joined its user-folder partner's cluster
+    assign[f"{dl}/1.jpg"] = -1         # copy left as noise
+    res = evaluate(_cl(assign), truth, photo_groups=groups)
+    il = res["identity_links"]
+    assert il["available"] is True and il["groups"] == 2 and il["links"] == 2
+    assert il["same_cluster_share"] == pytest.approx(0.5)
+    assert il["majority_folder_share"] == pytest.approx(0.5)
+    assert il["scattered_noise_share"] == pytest.approx(0.5)
+    assert il["per_tier"]["download"]["links"] == 2
+    assert len(il["missed"]) == 1
+    # without photo groups the check is reported as unavailable, not as a failure
+    assert evaluate(_cl(assign), truth)["identity_links"]["available"] is False
+    files = write_reports(res, str(tmp_path / "eval"))
+    assert any(f.endswith("identity_links_missed.csv") for f in files)
+    assert "identity links" in summary_text(res)
+
+
 # --------------------------------------------------------------- option parsing
 def test_option_parsing_and_sweeps():
     known = known_options("graph")
