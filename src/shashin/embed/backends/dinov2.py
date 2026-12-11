@@ -11,7 +11,7 @@ from __future__ import annotations
 import numpy as np
 
 from ..base import EmbeddingBackend, register
-from ._common import l2_normalise, model_ref, torch_device, torch_dtype
+from ._common import l2_normalise, model_ref, size_summary, torch_device, torch_dtype
 
 _MEAN_SUFFIX = "@mean"
 
@@ -49,6 +49,10 @@ class DinoV2Backend(EmbeddingBackend):
         self.model = AutoModel.from_pretrained(ref, dtype=self.dtype).to(self.device).eval()
         self.dim = int(self.model.config.hidden_size)
         self._num_registers = int(getattr(self.model.config, "num_register_tokens", 0) or 0)
+        self.model_input = {
+            "resize": size_summary(getattr(self.processor, "size", None)),
+            "crop": size_summary(getattr(self.processor, "crop_size", None)),
+        }
 
     def preprocess_size(self) -> int:
         return int(getattr(self.cfg.embed, "image_size", 0) or 448)

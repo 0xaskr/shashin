@@ -58,6 +58,13 @@ class EmbeddingGemma2Backend(EmbeddingBackend):
             config = None
         self.model = AutoModel.from_pretrained(ref, config=config, dtype=self.dtype).to(self.device).eval()
         self.dim = int(self.model.config.text_config.embedding_dim)
+        image_processor = getattr(self.processor, "image_processor", None)
+        self.model_input = {
+            "soft_tokens": int(getattr(image_processor, "max_soft_tokens", 280) or 280),
+            "patch": int(getattr(image_processor, "patch_size", 16) or 16),
+            "pooling_kernel": int(getattr(image_processor, "pooling_kernel_size", 3) or 3),
+            "aspect_preserving": True,
+        }
         self.text_prompt = str(getattr(self.cfg.embed, "text_prompt", "") or DEFAULT_TEXT_PROMPT)
         self._unused = set()
         try:

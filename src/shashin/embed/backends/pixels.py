@@ -26,6 +26,7 @@ class PixelsBackend(EmbeddingBackend):
 
     def load(self) -> None:
         self.dim = _SIZE * _SIZE
+        self.model_input = {"thumbnail": [_SIZE, _SIZE], "greyscale": True}
 
     def preprocess_size(self) -> int:
         # 64 px is plenty for a 16 px thumbnail and keeps JPEG decoding cheap.

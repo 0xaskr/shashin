@@ -5,6 +5,7 @@ backends have one ``@pytest.mark.gpu`` smoke test each; it skips when CUDA or th
 weights are unavailable, so a plain checkout still passes.
 """
 import gc
+import json
 import os
 import time
 
@@ -16,8 +17,8 @@ from shashin.catalog import Catalog, scan
 from shashin.config import Config
 from shashin.embed import available, get_backend
 from shashin.embed.base import EmbeddingSet
-from shashin.embed.images import load_image
-from shashin.embed.runner import default_name, embed_catalog
+from shashin.embed.images import LOADER_VERSION, load_image
+from shashin.embed.runner import default_name, embed_catalog, load_complete
 
 # --------------------------------------------------------------------------- helpers
 
@@ -131,10 +132,12 @@ def test_load_image_first_frame_of_animation(tmp_path):
     assert got is not None and got.mode == "RGB" and got.size == (30, 20)
 
 
-def test_load_image_never_raises(tmp_path):
+def test_load_image_reports_decode_failures(tmp_path):
     bad = tmp_path / "bad.jpg"
     bad.write_bytes(b"\xff\xd8\xff\xe0not a jpeg at all")
-    assert load_image(str(bad)) is None
+    failure: dict = {}
+    assert load_image(str(bad), failure=failure) is None
+    assert failure["kind"] == "decode" and failure["reason"]
 
     # cut a valid JPEG in half: libjpeg may salvage a partial image, or not
     cut = _save_jpeg(tmp_path / "cut.jpg", _pattern((300, 200)))
@@ -143,10 +146,63 @@ def test_load_image_never_raises(tmp_path):
         f.write(data[: len(data) // 2])
     got = load_image(cut)
     assert got is None or got.mode == "RGB"
-
-    assert load_image(str(tmp_path / "missing.jpg")) is None
-    assert load_image(str(tmp_path)) is None  # a directory, not an image
     assert load_image("") is None
+
+    # a missing file / a directory is an I/O problem, not a decode failure: it is
+    # raised so the runner retries instead of storing a permanent zero row (E3).
+    with pytest.raises(FileNotFoundError):
+        load_image(str(tmp_path / "missing.jpg"))
+    with pytest.raises(IsADirectoryError):
+        load_image(str(tmp_path))
+
+
+def test_load_image_composites_alpha_on_white(tmp_path):
+    """Transparent pixels must show white, not their hidden RGB value."""
+    clear = str(tmp_path / "clear.png")
+    Image.new("RGBA", (8, 8), (0, 0, 0, 0)).save(clear, "PNG")
+    got = load_image(clear)
+    assert got is not None and got.mode == "RGB"
+    assert got.getpixel((0, 0)) == (255, 255, 255)
+
+    opaque = str(tmp_path / "opaque.png")
+    Image.new("RGBA", (8, 8), (255, 0, 0, 255)).save(opaque, "PNG")
+    assert load_image(opaque).getpixel((0, 0)) == (255, 0, 0)
+
+
+def test_load_image_io_errors_are_not_swallowed(tmp_path, monkeypatch):
+    """MemoryError and OS I/O errors (errno set) are not decode failures."""
+    from shashin.embed import images as images_mod
+
+    def io_boom(*_a, **_k):
+        raise OSError(5, "input/output error")
+
+    monkeypatch.setattr(images_mod.Image, "open", io_boom)
+    with pytest.raises(OSError):
+        load_image(str(tmp_path / "x.jpg"))
+
+    def mem_boom(*_a, **_k):
+        raise MemoryError()
+
+    monkeypatch.setattr(images_mod.Image, "open", mem_boom)
+    with pytest.raises(MemoryError):
+        load_image(str(tmp_path / "x.jpg"))
+
+
+def test_runner_does_not_swallow_io_errors(tmp_path, monkeypatch):
+    """An I/O error reaches the runner instead of becoming a fake failed row."""
+    import shashin.embed.runner as runner_mod
+
+    cfg = _config(tmp_path)
+    cat = _catalog(cfg)
+    backend = get_backend(cfg, "pixels")
+    backend.load()
+
+    def io_boom(*_a, **_k):
+        raise OSError(5, "input/output error")
+
+    monkeypatch.setattr(runner_mod, "load_image", io_boom)
+    with pytest.raises(RuntimeError, match="OSError"):
+        embed_catalog(cfg, cat, backend)
 
 
 # --------------------------------------------------------------------------- registry / pixels
@@ -217,20 +273,146 @@ def test_runner_pixels_incremental(tmp_path):
     assert np.load(os.path.join(folder, "stamps.npy")).shape == (4, 2)
     assert EmbeddingSet.load(folder).meta["count"] == 4
 
-    # second run: every stamp is unchanged, nothing is decoded again
+    # a failed row is retried on the next run (E3)
     es2 = embed_catalog(cfg, cat, backend)
-    assert (es2.meta["embedded"], es2.meta["reused"]) == (0, 4)
-    assert np.array_equal(es.vectors, es2.vectors)
+    assert (es2.meta["embedded"], es2.meta["reused"]) == (1, 3)
+    assert es2.meta["failed"] == 1
+
+    # a second decode failure is permanent: it is no longer retried
+    es3 = embed_catalog(cfg, cat, backend)
+    assert (es3.meta["embedded"], es3.meta["reused"]) == (0, 4)
 
     # replace one image (content and mtime change): exactly that row is re-embedded
     target = cfg.lib.abs("CoserA/Set One/001.jpg")
     Image.new("RGB", (64, 48), (30, 30, 30)).save(target, "JPEG")
     stamp = time.time() + 5
     os.utime(target, (stamp, stamp))
-    es3 = embed_catalog(cfg, cat, backend)
-    assert (es3.meta["embedded"], es3.meta["reused"]) == (1, 3)
-    row = es3.row("CoserA/Set One/001.jpg")
-    assert row is not None and not np.array_equal(es3.vectors[row], es.vectors[row])
+    es4 = embed_catalog(cfg, cat, backend)
+    assert (es4.meta["embedded"], es4.meta["reused"]) == (1, 3)
+    row = es4.row("CoserA/Set One/001.jpg")
+    assert row is not None and not np.array_equal(es4.vectors[row], es.vectors[row])
+
+
+def test_failed_rows_are_logged_with_reason_and_tries(tmp_path):
+    cfg = _config(tmp_path)
+    cat = _catalog(cfg)
+    backend = get_backend(cfg, "pixels")
+    backend.load()
+    embed_catalog(cfg, cat, backend)
+    folder = EmbeddingSet.dir_for(cfg, "pixels")
+    broken = "CoserB/Broken/001.jpg"
+    with open(os.path.join(folder, "failed.json"), encoding="utf-8") as f:
+        failed = json.load(f)
+    assert broken in failed and failed[broken]["tries"] == 1
+    assert failed[broken]["reason"] and failed[broken]["permanent"] is False
+
+    embed_catalog(cfg, cat, backend)  # retry happens
+    with open(os.path.join(folder, "failed.json"), encoding="utf-8") as f:
+        failed = json.load(f)
+    assert failed[broken]["tries"] == 2 and failed[broken]["permanent"] is True
+
+
+def test_preprocess_key_guards_reuse(tmp_path):
+    """E2: a changed decode size invalidates the row cache; the key is in meta."""
+    cfg = _config(tmp_path)
+    cat = _catalog(cfg)
+    backend = get_backend(cfg, "pixels")
+    backend.load()
+    cfg.embed.image_size = 64
+    first = embed_catalog(cfg, cat, backend)
+    key = first.meta["preprocess"]
+    assert key["backend"] == "pixels" and key["model"] == "grey-16" and key["dim"] == 256
+    assert key["decode_size"] == 64 and key["loader"] == LOADER_VERSION
+    assert key["image_size"] == {"thumbnail": [16, 16], "greyscale": True}
+    assert first.meta["image_size"] == key["image_size"]  # what the model sees
+
+    cfg.embed.image_size = 4  # different preprocessing: old rows are not reusable
+    second = embed_catalog(cfg, cat, backend)
+    assert second.meta["preprocess"]["decode_size"] == 4
+    assert (second.meta["embedded"], second.meta["reused"]) == (4, 0)
+    assert not np.array_equal(first.vectors, second.vectors)
+
+    third = embed_catalog(cfg, cat, backend)  # same key as second: readable rows reused
+    assert (third.meta["embedded"], third.meta["reused"]) == (1, 3)  # broken row retried
+    fourth = embed_catalog(cfg, cat, backend)  # second decode failure: permanent
+    assert (fourth.meta["embedded"], fourth.meta["reused"]) == (0, 4)
+
+
+def test_legacy_set_without_preprocess_key_is_reused(tmp_path):
+    """Sets written before the key existed stay reusable when their facts match."""
+    cfg = _config(tmp_path)
+    cat = _catalog(cfg)
+    backend = get_backend(cfg, "pixels")
+    backend.load()
+    embed_catalog(cfg, cat, backend)
+    folder = EmbeddingSet.dir_for(cfg, "pixels")
+    old = EmbeddingSet.load(folder)
+    old.meta.pop("preprocess", None)
+    old.meta["image_size"] = 64  # the decode size the legacy loader recorded
+    old.meta.pop("pooling", None)
+    old.save(folder)
+    os.remove(os.path.join(folder, "failed.json"))  # legacy sets had no failure log
+
+    again = embed_catalog(cfg, cat, backend)
+    # the one known-broken row is retried (E3), every readable row is reused
+    assert (again.meta["embedded"], again.meta["reused"]) == (1, 3)
+    assert again.meta["legacy_reuse"] is True
+    retried = embed_catalog(cfg, cat, backend)  # failure count 2 -> permanent
+    assert (retried.meta["embedded"], retried.meta["reused"]) == (1, 3)
+    assert retried.meta["legacy_reuse"] is False  # key is in meta now
+    final = embed_catalog(cfg, cat, backend)
+    assert (final.meta["embedded"], final.meta["reused"]) == (0, 4)
+
+
+def test_subset_run_merges_into_complete_set(tmp_path):
+    """E1: --folder/--limit without --name edits the full set, never replaces it."""
+    cfg = _config(tmp_path)
+    cat = _catalog(cfg)
+    backend = get_backend(cfg, "pixels")
+    backend.load()
+    embed_catalog(cfg, cat, backend)  # complete 4-row set at "pixels"
+
+    slot = "CoserA/Set Two/001.png"
+    subset = embed_catalog(cfg, cat, backend, rels=[slot])
+    assert subset.meta["merged"] is True and subset.meta["count"] == 4
+    assert subset.meta["name"] == "pixels" and subset.meta["partial"] is False
+    assert (subset.meta["embedded"], subset.meta["reused"]) == (0, 4)
+    on_disk = EmbeddingSet.load(EmbeddingSet.dir_for(cfg, "pixels"))
+    assert on_disk.meta["count"] == 4 and len(on_disk.paths) == 4
+
+    # a limited subset also keeps every other row
+    limited = embed_catalog(cfg, cat, backend, limit=2)
+    assert limited.meta["merged"] is True and limited.meta["count"] == 4
+    assert len(EmbeddingSet.load(EmbeddingSet.dir_for(cfg, "pixels")).paths) == 4
+
+    # a changed image inside the subset is updated, the other rows stay
+    target = cfg.lib.abs(slot)
+    Image.new("RGB", (40, 30), (10, 200, 10)).save(target, "PNG")
+    stamp = time.time() + 5
+    os.utime(target, (stamp, stamp))
+    updated = embed_catalog(cfg, cat, backend, rels=[slot])
+    assert (updated.meta["embedded"], updated.meta["reused"]) == (1, 3)
+    assert updated.meta["count"] == 4
+
+
+def test_subset_run_without_existing_set_gets_partial_derived_name(tmp_path):
+    """E1: no complete set to merge into -> derived name + meta.partial = true."""
+    cfg = _config(tmp_path)
+    cat = _catalog(cfg)
+    backend = get_backend(cfg, "pixels")
+    backend.load()
+    es = embed_catalog(cfg, cat, backend, limit=2)
+    assert es.meta["derived_name"] is True and es.meta["partial"] is True
+    assert es.meta["count"] == 2 and es.meta["name"].startswith("pixels-limit2")
+    assert os.path.isdir(EmbeddingSet.dir_for(cfg, es.meta["name"]))
+    assert not os.path.isdir(EmbeddingSet.dir_for(cfg, "pixels"))  # nothing overwritten
+    with pytest.raises(ValueError):
+        load_complete(cfg, es.meta["name"])  # subsets are not complete sets
+
+    # rerunning the same subset is incremental under the same derived name
+    again = embed_catalog(cfg, cat, backend, limit=2)
+    assert again.meta["name"] == es.meta["name"]
+    assert (again.meta["embedded"], again.meta["reused"]) == (0, 2)
 
 
 def test_runner_limit_rels_and_empty(tmp_path):
@@ -267,7 +449,7 @@ def test_runner_uses_name_for_model_variants(tmp_path):
 
 
 def test_runner_checkpoints_and_resumes_after_crash(tmp_path):
-    """A crash mid-run keeps the finished rows; a rerun reuses them."""
+    """E4: a crash leaves only <name>.partial; a rerun finishes and renames it."""
     cfg = _config(tmp_path)
     cat = _catalog(cfg)
     cfg.embed.batch = 1
@@ -288,11 +470,15 @@ def test_runner_checkpoints_and_resumes_after_crash(tmp_path):
         embed_catalog(cfg, cat, backend)
     assert calls["n"] == 3
 
-    folder = EmbeddingSet.dir_for(cfg, "pixels")
-    partial = EmbeddingSet.load(folder)
+    final_dir = EmbeddingSet.dir_for(cfg, "pixels")
+    partial_dir = EmbeddingSet.dir_for(cfg, "pixels.partial")
+    assert not os.path.isdir(final_dir)  # never renamed into the final name
+    partial = EmbeddingSet.load(partial_dir)
     assert partial.meta["partial"] is True and partial.meta["count"] == 2
     assert len(partial.paths) == 2  # unfinished rows are absent, not marked done
-    assert np.load(os.path.join(folder, "stamps.npy")).shape == (2, 2)
+    assert np.load(os.path.join(partial_dir, "stamps.npy")).shape == (2, 2)
+    with pytest.raises(FileNotFoundError):
+        load_complete(cfg, "pixels")  # no finished set yet
 
     fresh = get_backend(cfg, "pixels")
     fresh.load()
@@ -300,6 +486,33 @@ def test_runner_checkpoints_and_resumes_after_crash(tmp_path):
     assert es.meta["count"] == 4 and es.meta["reused"] == 2 and es.meta["embedded"] == 2
     assert es.meta["partial"] is False
     assert es.ok.sum() == 3  # the broken file is still a failed row
+    assert os.path.isdir(final_dir) and not os.path.isdir(partial_dir)
+    assert len(load_complete(cfg, "pixels")) == 4
+
+
+def test_load_complete_refuses_partial_and_pending_rerun(tmp_path):
+    cfg = _config(tmp_path)
+    cat = _catalog(cfg)
+    backend = get_backend(cfg, "pixels")
+    backend.load()
+    embed_catalog(cfg, cat, backend)
+    assert load_complete(cfg, "pixels").meta["count"] == 4
+
+    # a leftover unfinished rerun is refused
+    os.makedirs(EmbeddingSet.dir_for(cfg, "pixels.partial"), exist_ok=True)
+    with pytest.raises(ValueError, match="unfinished rerun"):
+        load_complete(cfg, "pixels")
+    os.rmdir(EmbeddingSet.dir_for(cfg, "pixels.partial"))
+
+    # a set marked partial is refused too
+    folder = EmbeddingSet.dir_for(cfg, "pixels")
+    partial_set = EmbeddingSet.load(folder)
+    partial_set.meta["partial"] = True
+    partial_set.save(folder)
+    with pytest.raises(ValueError, match="partial"):
+        load_complete(cfg, "pixels")
+    with pytest.raises(FileNotFoundError):
+        load_complete(cfg, "no-such-set")
 
 
 def test_runner_retries_in_process_after_worker_failure(tmp_path):
@@ -348,10 +561,28 @@ def test_cli_embed_run(tmp_path, capsys):
         'exclude = ["CoserA/AI stuff"]\n'
         '[embed]\nbackend = "pixels"\nworkers = 0\nbatch = 2\n',
         encoding="utf-8")
-    assert main(["--config", str(toml), "embed", "--limit", "2"]) == 0
+    assert main(["--config", str(toml), "embed", "--limit", "2", "--name", "pixels"]) == 0
     out = capsys.readouterr().out
     assert "2 images ->" in out and "reused" in out
     assert os.path.isdir(EmbeddingSet.dir_for(cfg, "pixels"))
+
+
+def test_cli_embed_subset_note(tmp_path, capsys):
+    """E1: a subset without --name says that it wrote a partial derived set."""
+    from shashin.cli import main
+    cfg = _config(tmp_path)
+    cat = _catalog(cfg)
+    cat.save(Catalog.default_path(cfg))
+    toml = tmp_path / "shashin.toml"
+    toml.write_text(
+        f'library = "{cfg.library}"\nworkdir = "{cfg.work}"\n'
+        'exclude = ["CoserA/AI stuff"]\n'
+        '[embed]\nbackend = "pixels"\nworkers = 0\nbatch = 2\n',
+        encoding="utf-8")
+    assert main(["--config", str(toml), "embed", "--limit", "2"]) == 0
+    out = capsys.readouterr().out
+    assert "derived name" in out and "partial" in out
+    assert not os.path.isdir(EmbeddingSet.dir_for(cfg, "pixels"))
 
 
 # --------------------------------------------------------------------------- GPU backends

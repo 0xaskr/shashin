@@ -48,7 +48,7 @@ from ..tiers import C, D, RANK, U, X
 from .model import KINDS, LIB, QUAR, Action, Op, Plan, ReviewItem
 from .ops import (CollisionError, order_moves, quarantine_op, shared_sidecars,
                   with_sidecar)
-from .review import KEEP_ORDER                 # one source of truth for "keep order"
+from .review import KEEP_ORDER, SUMMARY_UNCHECKED   # single source of truth for review rules
 from .simulate import State, simulate
 
 #: a bulk renamer's running prefix in front of a stem ("0424_CoserA_SetB_1")
@@ -535,7 +535,8 @@ class _Builder:
         """
         def blocks_of(ms: list[_Member]) -> list[list[_Member]]:
             target = [m for m in ms if m.in_target]
-            target.sort(key=lambda m: P.rel(m.anchor or m.src))
+            # the review keeps a "keep" folder in browse (natural-name) order
+            target.sort(key=lambda m: _natural_key(m.order_name))
             by_src: dict[str, list[_Member]] = defaultdict(list)
             for m in ms:
                 if not m.in_target:
@@ -1735,6 +1736,15 @@ class _Builder:
         for folder, decision in sorted(self.order_decisions.items()):
             order[folder] = {"decision": decision,
                              "series": self.series_by_folder.get(folder, [])}
+        extra_meta = {
+            "clusters_split_by_coser": int(getattr(self.decisions, "split_clusters", 0) or 0),
+            "affinity_gate": dict(getattr(self.decisions, "affinity_stats", {}) or {}),
+        }
+        # the review recomputes every summary number; a new number may only live in
+        # the summary once plan.review whitelists it, otherwise it goes top-level
+        for key, value in extra_meta.items():
+            if key in SUMMARY_UNCHECKED:
+                summary[key] = value
         plan.meta = {
             "summary": summary,
             "units": units,
@@ -1745,6 +1755,7 @@ class _Builder:
             "empty_folders": empty_folders[:50],
             "notes": self.notes,
             "video_name_twins": list(self.video_twins),
+            **extra_meta,
         }
         plan.meta.update(plan.counts())
         summary.update(plan.counts())
@@ -1901,15 +1912,17 @@ class _Builder:
             "folders_created": dirs_new,
             "folders_renumbered": renumbered,
             "folders_absorbed": absorbed,
-            "folders_relocated": len(self.relocates),
+            "folders_relocated": sum(1 for u in units if u["mode"] == "relocate"),
             "folders_renamed": len(self.dir_fixes) + sum(
                 1 for a in plan.actions if a.kind == "name-fix" for op in a.ops
                 if op.role == "dir" and op.dst_area == LIB),
             "empty_folders": len(empty_folders),
-            "sets_merged": sum(1 for plan in self.target_plans
-                               if plan.mode != "new" and plan.members),
-            "sets_new": sum(1 for plan in self.target_plans
-                            if plan.mode == "new" and plan.members),
+            "sets_merged": sum(1 for a in plan.actions
+                               if a.kind == "set-merge" and a.ops
+                               and str(a.data.get("mode", "")).lower() != "new"),
+            "sets_new": sum(1 for a in plan.actions
+                            if a.kind == "set-new" and a.ops
+                            and str(a.data.get("mode", "new")).lower() == "new"),
             "loose_photographs": len(self.decisions.loose),
             "relocations": len(self.decisions.relocate),
             "review_items": 0,

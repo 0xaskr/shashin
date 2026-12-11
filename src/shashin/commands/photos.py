@@ -101,7 +101,12 @@ def run(cfg, args) -> int:
         if not os.path.isdir(emb_dir):
             print(f"no embeddings at {emb_dir}; run 'shashin import-legacy' first")
             return 2
-        emb = EmbeddingSet.load(emb_dir)
+        from ..embed.runner import load_complete
+        try:
+            emb = load_complete(cfg, "sscd-legacy")
+        except ValueError as e:
+            print(f"photos: {e}")
+            return 2
         covered = {(min(a, b), max(a, b)) for a, b, _v in legacy}
         kw = dict(k=args.k, exclude=cfg.exclude,
                   device=getattr(cfg.embed, "device", "auto"))

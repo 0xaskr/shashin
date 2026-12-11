@@ -71,8 +71,12 @@ def fuse_sets(sets: Sequence[EmbeddingSet], name: str = "fused",
 
 def build_fused(cfg, names: Sequence[str], name: str,
                 weights: Sequence[float] | None = None) -> EmbeddingSet:
-    """Load the named sets, fuse them and save the result as ``<name>``."""
-    sets = [EmbeddingSet.load(EmbeddingSet.dir_for(cfg, n)) for n in names]
+    """Load the named sets, fuse them and save the result as ``<name>``.
+
+    Partial or interrupted sets are refused (``embed.runner.load_complete``).
+    """
+    from ..embed.runner import load_complete
+    sets = [load_complete(cfg, n) for n in names]
     fused = fuse_sets(sets, name=name, weights=weights)
     fused.save(EmbeddingSet.dir_for(cfg, name))
     return fused

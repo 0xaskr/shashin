@@ -150,16 +150,17 @@ def _why(v) -> str:
 def build_groups(cfg, cat, verdicts, stats: Counter | None = None, tiers=None) -> "PhotoGroups":
     """Group the catalog's images from verified pairs and exact hashes.
 
-    ``verdicts`` is an iterable of ``(rel_a, rel_b, Verdict)``. All images that are not
-    in an excluded folder, not advert images and not truncated-only evidence appear in
-    the result, one group each unless evidence merged them. ``stats`` (when given)
-    receives the counts the command reports. ``tiers`` (optional, a
-    :class:`shashin.tiers.Tiers`) breaks exact metric ties between folders U > D > C.
+    ``verdicts`` is an iterable of ``(rel_a, rel_b, Verdict)``. Every catalog image that
+    is not in an excluded folder and is not an advert image appears in the result, one
+    group each unless evidence merged them. ``stats`` (when given) receives the counts
+    the command reports. ``tiers`` (optional, a :class:`shashin.tiers.Tiers`) breaks exact
+    metric ties between folders U > D > C.
 
-    The returned :class:`PhotoGroups` also carries (as attributes, and in
-    ``save_outputs``) ``confirm`` (group ids for review), ``ranked_by`` (rel -> first
-    losing criterion), ``fingerprint`` (rel -> content fingerprint) and ``conflicts``
-    (refused unions as ``{a, b, relation, why}``).
+    The returned :class:`PhotoGroups` carries the round-2 facts on its fields
+    ``confirm`` (group ids for review), ``ranked_by`` (rel -> first losing criterion),
+    ``fingerprint`` (rel -> content fingerprint) and ``conflicts`` (refused unions as
+    ``{a, b, relation, why}``); ``PhotoGroups.save`` writes them to ``groups.csv``,
+    ``kept_apart.csv`` and ``kept_apart_conflicts.csv``.
     """
     stats = stats if stats is not None else Counter()
     photos_cfg = cfg.photos

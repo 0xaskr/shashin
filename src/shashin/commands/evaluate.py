@@ -144,7 +144,12 @@ def run(cfg, args) -> int:
     if args.algo not in available():
         print(f"evaluate: unknown algo {args.algo!r}; available: {', '.join(sorted(available()))}")
         return 2
-    emb = EmbeddingSet.load(emb_dir)
+    from ..embed.runner import load_complete
+    try:
+        emb = load_complete(cfg, args.embeddings)
+    except ValueError as e:
+        print(f"evaluate: {e}")
+        return 2
     cc = get_clusterer(cfg, args.algo)
     known = cc.known_options()
     try:

@@ -37,7 +37,12 @@ def run(cfg, args) -> int:
     if not os.path.isdir(emb_dir):
         print(f"affinity: no embedding set at {emb_dir}")
         return 2
-    emb = EmbeddingSet.load(emb_dir)
+    from ..embed.runner import load_complete
+    try:
+        emb = load_complete(cfg, args.embeddings)
+    except ValueError as e:
+        print(f"affinity: {e}")
+        return 2
     cat = Catalog.load(Catalog.default_path(cfg))
     groups = load_photo_groups(cfg, cat)
     print(f"embeddings {args.embeddings}: {len(emb)} rows, {int(emb.ok.sum())} valid; "

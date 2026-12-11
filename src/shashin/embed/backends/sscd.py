@@ -60,6 +60,8 @@ class SscdBackend(EmbeddingBackend):
         if str(self.device).startswith("cuda") and dtype in (torch.float16, torch.bfloat16):
             self._autocast = dtype
         self.dim = 512
+        self.model_input = {"short_side": _SIDE, "centre_crop": [_SIDE, _SIDE],
+                            "normalisation": "imagenet"}
 
     def preprocess_size(self) -> int:
         return _SIDE

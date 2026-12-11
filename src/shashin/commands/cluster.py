@@ -146,7 +146,12 @@ def run(cfg, args) -> int:
         if not os.path.isdir(emb_dir):
             print(f"cluster: no embedding set at {emb_dir}")
             return 2
-        emb = EmbeddingSet.load(emb_dir)
+        from ..embed.runner import load_complete
+        try:
+            emb = load_complete(cfg, args.embeddings)
+        except ValueError as e:
+            print(f"cluster: {e}")
+            return 2
         emb_name = args.embeddings
     cat = Catalog.load(Catalog.default_path(cfg))
     cc = get_clusterer(cfg, args.algo)

@@ -10,7 +10,7 @@ from __future__ import annotations
 import numpy as np
 
 from ..base import EmbeddingBackend, register
-from ._common import l2_normalise, model_ref, torch_device, torch_dtype
+from ._common import l2_normalise, model_ref, size_summary, torch_device, torch_dtype
 
 
 @register("siglip")
@@ -35,6 +35,11 @@ class SiglipBackend(EmbeddingBackend):
         vision_cfg = getattr(self.model.config, "vision_config", None)
         self.dim = int(getattr(vision_cfg, "projection_dim", 0)
                        or getattr(vision_cfg, "hidden_size", 0) or 0)
+        image_processor = getattr(self.processor, "image_processor", None)
+        self.model_input = {
+            "resize": size_summary(getattr(image_processor, "size", None)),
+            "crop": size_summary(getattr(image_processor, "crop_size", None)),
+        }
 
     def preprocess_size(self) -> int:
         return int(getattr(self.cfg.embed, "image_size", 0) or 448)

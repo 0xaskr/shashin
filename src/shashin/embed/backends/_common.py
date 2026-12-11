@@ -90,3 +90,20 @@ def chunks(seq, size: int):
     size = max(1, int(size))
     for i in range(0, len(seq), size):
         yield seq[i:i + size]
+
+
+def size_summary(size) -> dict | None:
+    """A plain JSON-able dict from a transformers size spec (``SizeDict`` etc.).
+
+    ``None`` fields are dropped, so the result is small enough to sit in an
+    embedding set's meta as "what the processor is configured to do".
+    """
+    if size is None:
+        return None
+    try:
+        data = dict(size)
+    except Exception:  # noqa: BLE001 - not every version uses a mapping
+        data = {k: v for k, v in getattr(size, "__dict__", {}).items()}
+    out = {str(k): v for k, v in data.items() if v is not None and not str(k).startswith("_")}
+    return out or None
+

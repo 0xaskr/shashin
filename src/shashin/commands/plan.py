@@ -37,6 +37,9 @@ def add_parser(sub) -> None:
     p.add_argument("--audit", metavar="DIR",
                    help="audit CSV directory (default <workdir>/audit)")
     p.add_argument("--names", help="name fixes CSV (default <workdir>/names/fixes.csv)")
+    p.add_argument("--affinity", metavar="DIR",
+                   help="folder/image affinity data (calibration.json + folder_affinity.csv "
+                        "+ image_match.csv, written by `shashin cluster`)")
     p.set_defaults(func=run)
 
 
@@ -190,7 +193,15 @@ def _print_summary(plan, report, out_dir: str) -> None:
           f"{summary.get('folders_relocated', 0)} relocated, "
           f"{summary.get('empty_folders', 0)} left empty")
     print(f"review items: {len(plan.review)}")
-    twins = [r for r in ((plan.meta or {}).get("video_name_twins") or ())
+    meta = plan.meta or {}
+    if meta.get("clusters_split_by_coser"):
+        print(f"clusters split by coser: {meta['clusters_split_by_coser']}")
+    aff = meta.get("affinity_gate") or {}
+    if aff.get("enabled"):
+        print(f"affinity gate: {aff.get('files_left', 0)} files left, "
+              f"{aff.get('folders_flagged', 0)} folders flagged "
+              f"(tau {aff.get('tau')})")
+    twins = [r for r in (meta.get("video_name_twins") or ())
              if isinstance(r, dict)]
     if twins:
         by_cause: dict[str, int] = {}
@@ -244,9 +255,23 @@ def run(cfg, args) -> int:
     # a garbled folder that is a byte-identical duplicate is quarantined: no set
     # may choose it as its target, the clean sibling is the target
     dup_folders = duplicate_folder_fixes(cat, names) if names else {}
+    affinity = None
+    if getattr(args, "affinity", None):
+        from ..decide import Affinity
+        aff_dir = os.path.expanduser(args.affinity)
+        affinity = Affinity.load(aff_dir)
+        print(f"affinity: {aff_dir} (tau {affinity.tau}, {len(affinity.folders)} "
+              f"folders, {len(affinity.images)} images)")
     decider = Decider(cat, tiers, groups, clustering, label_fn=_label_fn(),
-                      skip_targets=set(dup_folders))
+                      skip_targets=set(dup_folders), affinity=affinity)
     decisions = decider.decide()
+    if decisions.split_clusters:
+        print(f"clusters split by coser: {decisions.split_clusters}")
+    if decisions.affinity_stats.get("enabled"):
+        stats = decisions.affinity_stats
+        print(f"affinity gate: {stats.get('files_left', 0)} files left in place, "
+              f"{stats.get('sets_affected', 0)} sets, "
+              f"{stats.get('folders_flagged', 0)} folders flagged")
 
     plan = build(cfg, cat, tiers, decisions, groups, clustering=clustering,
                  video_dups=data.get("video_dups") or (),

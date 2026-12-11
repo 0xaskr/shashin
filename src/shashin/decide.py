@@ -37,7 +37,11 @@ Pure planning: no file access. Ordering, numbering and op generation are done by
 """
 from __future__ import annotations
 
+import csv
+import json
 import math
+import os
+import re
 from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field
 from typing import Callable, Iterable
@@ -52,6 +56,121 @@ WRAPPER = 0.90         # share of a source folder's images that makes the rest f
 SPLIT_SHARE = 0.10     # a target needs this share of a folder's leaving files (M8)
 DUP_USER_SHARE = 0.90  # two user folders sharing this share of the smaller one are duplicates
 CHARACTER_SHARE = 0.60  # members mostly under one character folder -> nest the new set there
+AFFINITY_TOP1_SHARE = 0.50   # folder gate: the target must be this share of the source's images
+AFFINITY_TOP1_RATIO = 2      # ... and hold twice as many as the runner-up
+
+
+# --------------------------------------------------------------------------- coser
+def user_tops(tiers) -> list[str]:
+    """User top-level folders (cosers), longest first (a token match is longest-first)."""
+    return sorted((t for t in tiers.ctx.top_folders if tiers.of(t) == U),
+                  key=lambda t: (-len(t), t))
+
+
+def _token_in(name: str, token: str) -> bool:
+    """``token`` appears in ``name`` as a whole token (case-insensitive)."""
+    if not token:
+        return False
+    low = name.casefold()
+    tl = token.casefold()
+    start = 0
+    while True:
+        i = low.find(tl, start)
+        if i < 0:
+            return False
+        before = low[i - 1] if i > 0 else ""
+        after = low[i + len(tl)] if i + len(tl) < len(low) else ""
+        if not (before.isalnum() and before.isascii()) and \
+                not (after.isalnum() and after.isascii()):
+            return True
+        start = i + 1
+
+
+def match_user_top(tiers, name: str) -> str:
+    """The user top-level folder whose name appears as a token in ``name``, or ''."""
+    for t in user_tops(tiers):
+        if t.casefold() == name.casefold():
+            return t
+        if _token_in(name, t):
+            return t
+    return ""
+
+
+def coser_of_folder(tiers, folder: str) -> str:
+    """The coser a folder belongs to, for the cluster partition.
+
+    A user top-level folder is its own coser; a download/collection top-level whose
+    name contains a user top-level name as a whole token is that coser; anything
+    else is its own top-level folder.
+    """
+    top = P.parts(folder)[0] if folder else ""
+    if not top:
+        return ""
+    if tiers.of(top) == U:
+        return top
+    if tiers.of(top) in (D, C):
+        matched = match_user_top(tiers, top)
+        if matched:
+            return matched
+    return top
+
+
+@dataclass
+class Affinity:
+    """Calibrated folder/image affinity used to gate moves into user folders.
+
+    Built from ``folder_affinity.csv``, ``image_match.csv`` and
+    ``calibration.json`` written by ``shashin.cluster``. Absent data means no gate.
+    """
+
+    tau: float = 1.0
+    folders: dict[str, dict] = field(default_factory=dict)   # key(folder) -> row
+    images: dict[str, dict] = field(default_factory=dict)    # rel -> row
+
+    @classmethod
+    def load(cls, folder: str) -> "Affinity":
+        aff = cls()
+        cal = os.path.join(folder, "calibration.json")
+        if os.path.isfile(cal):
+            with open(cal, encoding="utf-8") as fh:
+                data = json.load(fh)
+            try:
+                aff.tau = float(data.get("tau") or 1.0)
+            except (TypeError, ValueError):
+                aff.tau = 1.0
+        fpath = os.path.join(folder, "folder_affinity.csv")
+        if os.path.isfile(fpath):
+            with open(fpath, newline="", encoding="utf-8-sig") as fh:
+                for row in csv.DictReader(fh):
+                    rel = P.rel(str(row.get("folder") or ""))
+                    if rel:
+                        aff.folders[P.key(rel)] = row
+        ipath = os.path.join(folder, "image_match.csv")
+        if os.path.isfile(ipath):
+            with open(ipath, newline="", encoding="utf-8-sig") as fh:
+                for row in csv.DictReader(fh):
+                    rel = P.rel(str(row.get("rel") or ""))
+                    if rel:
+                        aff.images[rel] = row
+        return aff
+
+
+def _float(row: dict, name: str, default: float = 0.0) -> float:
+    try:
+        return float(row.get(name) or default)
+    except (TypeError, ValueError):
+        return default
+
+
+def _int(row: dict, name: str, default: int = 0) -> int:
+    try:
+        return int(float(row.get(name) or default))
+    except (TypeError, ValueError):
+        return default
+
+
+def _truthy(value) -> bool:
+    return str(value).strip().lower() in ("1", "true", "yes", "y", "on")
 
 
 @dataclass
@@ -101,6 +220,10 @@ class Decisions:
     cleanup: list[str] = field(default_factory=list)
     #: folders the plan will create (their names are already ASCII and unique)
     new_folders: list[str] = field(default_factory=list)
+    #: clusters that mixed two or more cosers and were split into separate sets
+    split_clusters: int = 0
+    #: affinity gate statistics (files left in place, sets affected, tau)
+    affinity_stats: dict = field(default_factory=dict)
 
     def by_target(self) -> dict[str, list[SetDecision]]:
         d: dict[str, list[SetDecision]] = defaultdict(list)
@@ -167,21 +290,18 @@ def new_folder_name(label: str) -> str:
 def default_coser_of(tiers) -> Callable[[str], str]:
     """Coser folder for a member folder: a *user* top-level folder, or ''.
 
-    'CoserA - set' -> 'CoserA' when a user top-level folder 'CoserA' exists; a
-    publisher or collection top level never becomes a coser (the set needs a home).
+    'CoserA - set' -> 'CoserA' when a user top-level folder 'CoserA' exists, also
+    when the download name carries a prefix; a publisher or collection top level
+    with no user name in it never becomes a coser (the set needs a home).
     """
-    tops = sorted((t for t in tiers.ctx.top_folders if tiers.of(t) == U), key=len, reverse=True)
 
     def coser_of(folder: str) -> str:
         top = P.parts(folder)[0] if folder else ""
-        if top and tiers.of(top) == U:
+        if not top:
+            return ""
+        if tiers.of(top) == U:
             return top
-        low = top.casefold()
-        for t in tops:
-            tl = t.casefold()
-            if tl != low and low.startswith(tl):
-                return t
-        return ""
+        return match_user_top(tiers, top)
     return coser_of
 
 
@@ -191,7 +311,8 @@ class Decider:
                  label_fn: Callable[[list[str]], str | None] | None = None,
                  coser_of: Callable[[str], str] | None = None,
                  claim_share: float = CLAIM_SHARE, owner_share: float = OWNER_SHARE,
-                 min_claim: int = MIN_CLAIM, skip_targets: Iterable[str] = ()):
+                 min_claim: int = MIN_CLAIM, skip_targets: Iterable[str] = (),
+                 affinity: "Affinity | None" = None):
         self.cat, self.tiers, self.groups, self.clustering = cat, tiers, groups, clustering
         self.label_fn = label_fn or (lambda rels: None)
         self.coser_of = coser_of or default_coser_of(tiers)
@@ -199,9 +320,12 @@ class Decider:
         # folders a garbled-name check found to be byte-identical duplicates: they
         # are quarantined, so no set may choose one as its target
         self.skip_targets = {P.key(f) for f in (skip_targets or ())}
+        self.affinity = affinity
         self.review: list[dict] = []
         self.new_folders: list[str] = []
         self.cleanup: list[str] = []
+        self.split_clusters = 0
+        self.affinity_stats: dict = {}
         self._new_keys: set[str] = set()
         self._existing_keys: set[str] = set()
 
@@ -277,31 +401,43 @@ class Decider:
         claimed: dict[str, str] = {}          # photograph id -> target (first set wins)
         for c in sorted(clusters, key=lambda c: (-c.size, c.id)):
             members = [r for r in c.members if r in cat and self.tiers.of(P.parent(r)) != X]
-            photos = {photo_id(groups, r) for r in members}
-            photos -= set(claimed)
-            if len(photos) < 2:
+            if not members:
                 continue
-            # every copy of every photograph belongs to the set, also copies the
-            # embedding left out (identity is stronger evidence than similarity)
-            all_rels = sorted({r for p in photos for r in copies.get(p, [p])})
-            holders = Counter(P.parent(r) for r in all_rels)
-            target, mode, why = self.choose_target(photos, folder_photos, holders)
-            label = ""
-            if mode == "new":
-                label = (self.label_fn(all_rels) or "").strip()
-                target = self._new_target(label, all_rels, holders)
-                if not target:
+            # item 9: a cluster must never merge two cosers. Split by coser first;
+            # each part is decided (and targeted) on its own.
+            parts: dict[str, list[str]] = defaultdict(list)
+            for r in members:
+                parts[self.coser_of_folder(P.parent(r))].append(r)
+            if len(parts) > 1:
+                self.split_clusters += 1
+            for coser_key in sorted(parts, key=lambda k: (-len(parts[k]), k)):
+                part_members = parts[coser_key]
+                photos = {photo_id(groups, r) for r in part_members}
+                photos -= set(claimed)
+                if len(photos) < 2:
                     continue
-            d = SetDecision(cluster=c.id, target=target, target_mode=mode,
-                            photographs=sorted(photos), label=label, why=why)
-            self._fill(d, photos, copies)
-            d.evidence = self._evidence(d, photos, copies, folder_photos, holders)
-            for p in photos:
-                claimed[p] = target
-            sets.append(d)
+                # every copy of every photograph belongs to the set, also copies the
+                # embedding left out (identity is stronger evidence than similarity)
+                all_rels = sorted({r for p in photos for r in copies.get(p, [p])})
+                holders = Counter(P.parent(r) for r in all_rels)
+                target, mode, why = self.choose_target(photos, folder_photos, holders)
+                label = ""
+                if mode == "new":
+                    label = (self.label_fn(all_rels) or "").strip()
+                    target = self._new_target(label, all_rels, holders)
+                    if not target:
+                        continue
+                d = SetDecision(cluster=c.id, target=target, target_mode=mode,
+                                photographs=sorted(photos), label=label, why=why)
+                self._fill(d, photos, copies)
+                d.evidence = self._evidence(d, photos, copies, folder_photos, holders)
+                for p in photos:
+                    claimed[p] = target
+                sets.append(d)
         loose = self._loose(copies, claimed)
         self._report_untouched(sets, loose)
         self._folder_splits(sets, loose)
+        self._apply_affinity(sets)
         self._follow_media(sets)
         self._duplicate_user_folders(folder_photos)
         all_decisions = list(sets) + list(loose)
@@ -309,7 +445,13 @@ class Decider:
         relocate = self._relocate(fates)
         self._split_suggestions()
         return Decisions(sets, fates, self.review, loose, relocate,
-                         cleanup=self.cleanup, new_folders=self.new_folders)
+                         cleanup=self.cleanup, new_folders=self.new_folders,
+                         split_clusters=self.split_clusters,
+                         affinity_stats=self.affinity_stats)
+
+    def coser_of_folder(self, folder: str) -> str:
+        """The coser of a folder under the shared rule (user/D/C token match)."""
+        return coser_of_folder(self.tiers, folder)
 
     # ------------------------------------------------------------------ new home
     def _new_target(self, label: str, rels: list[str], holders: Counter) -> str:
@@ -643,13 +785,148 @@ class Decider:
                           "files are moved until the owner decides"})
         if not flagged:
             return
-        # "none of its files move" includes quarantine: a flagged folder keeps every
-        # copy where it is, so no other set may quarantine one of them either
+        # "none of its files move [to another set's target]" includes the per-image
+        # moves into targets, but not the duplicate quarantine that keeps one version
+        # per folder (invariant 5 needs that inside a user folder too)
         for d in list(sets) + list(loose):
-            for mapping in (d.bring, d.bring_media, d.replace, d.redundant):
+            for mapping in (d.bring, d.bring_media, d.replace):
                 for r in [r for r in mapping if P.key(P.parent(r)) in flagged]:
                     mapping.pop(r, None)
             self._recompute_sources(d)
+
+    def _shared_verified_photos(self, folder: str, target_key: str, d: SetDecision) -> int:
+        """Photographs of the set with verified copies both in ``folder`` and the target."""
+        if self.groups is None:
+            return self.min_claim if d.evidence.get(folder) == "verified" else 0
+        fkey = P.key(folder)
+        n = 0
+        for p in d.photographs:
+            parts = self.groups.members.get(p) or ()
+            keys = {P.key(P.parent(r)) for r in parts}
+            if fkey in keys and target_key in keys:
+                n += 1
+        return n
+
+    def _identity_partner_in(self, rel: str, target_key: str) -> bool:
+        """A verified version of this photograph already lives in the target folder."""
+        if self.groups is None:
+            return False
+        gid = self.groups.group_of.get(P.rel(rel))
+        if gid is None:
+            return False
+        for r in self.groups.members.get(gid) or ():
+            if P.rel(r) != P.rel(rel) and P.key(P.parent(r)) == target_key:
+                return True
+        return False
+
+    def _same_coser(self, a: str, b: str) -> bool:
+        return coser_of_folder(self.tiers, a).casefold() == \
+            coser_of_folder(self.tiers, b).casefold()
+
+    def _affinity_allows(self, rel: str, folder: str, target_key: str,
+                         d: SetDecision, collection: bool, tau: float) -> bool:
+        if self.affinity is None:
+            return True
+        # identity is stronger than affinity, in both gates
+        if self._identity_partner_in(rel, target_key):
+            return True
+        if not collection:
+            need = min(self.min_claim, len(d.photographs))
+            if self._shared_verified_photos(folder, target_key, d) >= need:
+                return True
+            row = self.affinity.folders.get(P.key(folder))
+            if not row:
+                return False
+            top1 = P.key(str(row.get("top1_folder") or ""))
+            share = _float(row, "top1_share")
+            n1 = _int(row, "top1_n")
+            n2 = _int(row, "top2_n")
+            same_coser = _truthy(row.get("same_coser_top1", "1"))
+            return (top1 == target_key and share >= AFFINITY_TOP1_SHARE
+                    and n1 >= AFFINITY_TOP1_RATIO * n2 and same_coser)
+        row = self.affinity.images.get(P.rel(rel))
+        if not row:
+            return False
+        best = str(row.get("best_u_folder") or "")
+        cos = _float(row, "best_cos")
+        if P.key(best) == target_key and cos >= tau and self._same_coser(best, folder):
+            return True
+        return False
+
+    def _apply_affinity(self, sets: list[SetDecision]) -> None:
+        """Item 10: only move a D/C image into a user target the affinity supports.
+
+        A failing move stays where it is and is reported as ``weak-folder-match``.
+        Sets with a download target or a new folder are not gated.
+        """
+        self.affinity_stats = {"enabled": self.affinity is not None}
+        if self.affinity is None:
+            return
+        multi = {P.key(x) for x in getattr(self.tiers.ctx, "multi_set", set())}
+        agg: dict[tuple, dict] = {}
+        left = 0
+        affected: set[int] = set()
+        for d in sets:
+            if d.target_mode != "user":
+                continue
+            tkey = P.key(d.target)
+            items = []
+            for name in ("bring", "replace", "bring_media"):
+                for rel in list(getattr(d, name)):
+                    items.append((name, P.rel(rel)))
+            for name, rel in sorted(items):
+                folder = P.parent(rel)
+                tier = self.tiers.of(folder)
+                if tier not in (D, C):
+                    continue
+                collection = tier == C or P.key(folder) in multi
+                if self._affinity_allows(rel, folder, tkey, d, collection,
+                                         float(self.affinity.tau)):
+                    continue
+                mapping = getattr(d, name)
+                if name == "replace":
+                    replaced = mapping.pop(rel, None)
+                    if replaced:
+                        d.redundant.pop(P.rel(replaced), None)
+                else:
+                    mapping.pop(rel, None)
+                self._recompute_sources(d)
+                left += 1
+                affected.add(id(d))
+                key = (P.key(folder), tkey, collection)
+                if key not in agg:
+                    row = (self.affinity.images.get(rel) if collection
+                           else self.affinity.folders.get(P.key(folder))) or {}
+                    agg[key] = {"folder": folder, "target": d.target, "count": 0,
+                                "example": rel, "row": row, "collection": collection}
+                agg[key]["count"] += 1
+        for key in sorted(agg, key=lambda k: (k[0], k[1], k[2])):
+            info = agg[key]
+            row = info["row"]
+            detail = (f"{info['count']} file(s) would move to {info['target']!r} but the "
+                      f"affinity gate is weak")
+            if row:
+                detail += (f" (top1 {row.get('top1_folder', '')!r} share "
+                           f"{row.get('top1_share', '')}, {row.get('top1_n', '')} vs "
+                           f"{row.get('top2_n', '')})")
+            self.review.append({
+                "category": "weak-folder-match", "where": info["folder"],
+                "detail": detail,
+                "advice": "the folder may belong to another coser/set; review the match "
+                          "before moving anything",
+                "data": {"target": info["target"], "count": info["count"],
+                         "example": info["example"],
+                         "collection": info["collection"],
+                         "top1_folder": row.get("top1_folder", ""),
+                         "top1_share": row.get("top1_share", ""),
+                         "top1_n": row.get("top1_n", ""),
+                         "top2_folder": row.get("top2_folder", ""),
+                         "top2_n": row.get("top2_n", ""),
+                         "best_u_folder": row.get("best_u_folder", ""),
+                         "best_cos": row.get("best_cos", "")}})
+        self.affinity_stats = {"enabled": True, "tau": float(self.affinity.tau),
+                               "files_left": left, "sets_affected": len(affected),
+                               "folders_flagged": len(agg)}
 
     def _follow_media(self, sets: list[SetDecision]) -> None:
         """B1: a source folder that feeds one target almost entirely follows it."""

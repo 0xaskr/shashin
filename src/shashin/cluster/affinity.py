@@ -410,12 +410,21 @@ def _summary(calibration: dict, image_rows, folder_rows, agreement: dict, info: 
     cross_f = [r for r in folder_rows if r["top1_folder"] and r["same_coser_top1"] == 0]
     cross_i = sum(1 for r in image_rows if r["best_u_folder"] and r["_cross_coser"])
     rep = calibration["report"]
+    tau = rep["tau"]
+    matched = [r for r in image_rows if r["best_cos"] != "" and float(r["best_cos"]) >= tau]
+    matched_cross = sum(1 for r in matched if r["_cross_coser"])
+    matched_identity = sum(1 for r in matched if r["identity_partner"] == 1)
     return {
-        "tau": rep["tau"],
+        "tau": tau,
         "positive_recall_at_tau": rep["positive_recall_at_tau"],
         "negative_rate_above_tau": rep["negative_rate_above_tau"],
         "dc_folders": len(folder_rows),
         "dc_images": len(image_rows),
+        "matched_images": len(matched),
+        "matched_images_share": round(len(matched) / len(image_rows), 4) if image_rows else 0.0,
+        "matched_cross_coser": int(matched_cross),
+        "matched_cross_coser_share": round(matched_cross / len(matched), 4) if matched else 0.0,
+        "matched_identity": int(matched_identity),
         "folders_strong": len(strong),
         "folders_strong_share": round(len(strong) / len(folder_rows), 4) if folder_rows else 0.0,
         "folders_cross_coser": len(cross_f),
@@ -519,7 +528,11 @@ def summary_text(result: dict) -> str:
         f"D/C: {s['dc_folders']} folders / {s['dc_images']} images; "
         f"strong folders (top1_share>=0.5 and matched>=3): {s['folders_strong']} "
         f"({s['folders_strong_share']:.1%})",
-        f"cross-coser: {s['folders_cross_coser']} folders "
+        f"calibrated image matches (best_cos>=tau): {s['matched_images']} "
+        f"({s['matched_images_share']:.1%}); cross-coser among them "
+        f"{s['matched_cross_coser']} ({s['matched_cross_coser_share']:.1%}); "
+        f"identity-backed {s['matched_identity']}",
+        f"cross-coser top1 (all images): {s['folders_cross_coser']} folders "
         f"({s['folders_cross_coser_share']:.1%}), "
         f"{s['images_cross_coser']} images ({s['images_cross_coser_share']:.1%})",
     ]

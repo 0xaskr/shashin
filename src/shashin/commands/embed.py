@@ -46,6 +46,13 @@ def run(cfg, args) -> int:
         return 1
     cat = Catalog.load(cat_path)
 
+    from ..tiers import require_excludes
+    try:  # a typo in `exclude` must not silently embed the excluded folder
+        require_excludes(cfg, cat)
+    except ValueError as e:
+        print(f"embed: {e}", file=sys.stderr)
+        return 1
+
     rels = None
     if args.folder:
         from .. import paths as P
@@ -82,8 +89,17 @@ def run(cfg, args) -> int:
     folder = EmbeddingSet.dir_for(cfg, es.meta.get("name") or backend.name)
     elapsed = time.time() - t0
     rate = es.meta.get("count", 0) / max(elapsed, 1e-6)
+    if es.meta.get("derived_name"):
+        print(f"\nnote: no complete '{es.meta.get('base_name')}' set found, so this subset run was "
+              f"written to the derived name '{es.meta.get('name')}' and marked partial "
+              f"(meta.partial=true). Rerun without --folder/--limit to build the complete set.")
+    elif es.meta.get("merged"):
+        print(f"\nnote: subset merged into the existing complete '{es.meta.get('name')}' set; "
+              f"all other rows were kept.")
     print(f"\n{es.meta.get('count', 0)} images -> {folder}")
     print(f"  embedded {es.meta.get('embedded', 0)}, reused {es.meta.get('reused', 0)}, "
           f"failed {es.meta.get('failed', 0)}, dim {backend.dim}")
     print(f"  {elapsed:.1f}s, {rate:.1f} img/s")
+    if es.meta.get("legacy_reuse"):
+        print("  note: rows were reused from a set built before the preprocessing key existed")
     return 0
