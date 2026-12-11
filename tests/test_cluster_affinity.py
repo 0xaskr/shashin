@@ -189,7 +189,8 @@ def test_write_affinity_files(tmp_path):
     out = str(tmp_path / "aff")
     files = write_affinity(res, out)
     names = {f.rsplit("/", 1)[-1] for f in files}
-    assert names == {"calibration.json", "image_match.csv", "folder_affinity.csv"}
+    assert names == {"calibration.json", "image_match.csv", "folder_affinity.csv",
+                     "pair_affinity.csv"}
     with open(tmp_path / "aff" / "calibration.json", encoding="utf-8") as f:
         cal = json.load(f)
     assert {"tau", "positive_recall_at_tau", "positives", "negatives"} <= set(cal)
@@ -205,19 +206,126 @@ def test_write_affinity_files(tmp_path):
                                "top2_n", "identity_links_top1", "same_coser_top1"}
 
 
+# --------------------------------------------------------------- pair score
+def test_pair_row_scores_skips_same_photograph_copies():
+    from shashin.cluster.affinity import pair_row_scores
+    source = _unit(np.array([[1.0, 0.0], [1.0, 0.1]], np.float32))
+    target = np.array([[1.0, 0.0], [0.0, 1.0]], np.float32)
+    # source row 0 and target row 0 are versions of one photograph -> skipped
+    scores = pair_row_scores(source, np.array([5, -1]), target, np.array([5, -1]))
+    assert scores[0] == pytest.approx(0.0)                     # only e1 is left
+    row1 = (float(np.dot(source[1], target[0])) + float(np.dot(source[1], target[1]))) / 2
+    assert scores[1] == pytest.approx(row1, abs=1e-5)
+    # top-1 uses only the best neighbour
+    top1 = pair_row_scores(source, np.array([5, -1]), target, np.array([5, -1]), top=1)
+    assert top1[1] == pytest.approx(float(np.dot(source[1], target[0])), abs=1e-5)
+
+
+def _pair_case():
+    """Five U leaf folders of two cosers (10 images each) plus D/C parts."""
+    rng = np.random.default_rng(11)
+    files, vecs = [], []
+
+    def add(rel, base, n, jitter=0.01):
+        v = _unit(BASES[base] + jitter * rng.normal(size=(n, DIM)))
+        for i in range(n):
+            files.append(MediaFile(rel=f"{rel}/{i}.jpg", kind="image"))
+            vecs.append(v[i])
+
+    add("CoserA/Char1/OutfitA", 0, 10)
+    add("CoserA/Char1/OutfitB", 1, 10)
+    add("CoserA/Char1/OutfitC", 2, 10)
+    add("CoserB/Char2/OutfitD", 3, 10)
+    add("CoserB/Char2/OutfitE", 4, 10)
+    add("CoserA/DL1 [30P]", 0, 3)              # D part that looks like OutfitA
+    add("CoserA/Big collection/x", 1, 2)       # C part that looks like OutfitB
+    groups = {f"CoserA/Char1/OutfitA/0.jpg": "g1", f"CoserA/DL1 [30P]/0.jpg": "g1"}
+    cfg = Config()
+    cfg.workdir = "/nonexistent-shashin-work"
+    cat = Catalog(files)
+    emb = EmbeddingSet(np.asarray(vecs, np.float32), [f.rel for f in files],
+                       np.ones(len(files), bool), {"name": "pair"})
+    return cfg, cat, emb, groups
+
+
+def test_calibrate_pairs_buckets():
+    from shashin.cluster.affinity import PAIR_BUCKETS, calibrate_pairs, coser_fn
+    cfg, cat, emb, groups = _pair_case()
+    tiers = Tiers(cfg, TierContext.load(cfg, cat))
+    coser = coser_fn(cfg, cat, tiers)
+    cal = calibrate_pairs(cfg, emb, cat, tiers, coser, groups, fpr=0.01, seed=0, min_images=8)
+    assert [b["bucket"] for b in cal["buckets"]] == [
+        "20+" if b == PAIR_BUCKETS[-1] else str(b) for b in PAIR_BUCKETS]
+    assert cal["folders"] == 5
+    for b in cal["buckets"]:
+        assert 0.0 <= b["threshold"] <= 1.0
+        assert b["same_coser_fpr"] <= 0.01
+        if b["positives"]:
+            assert b["positive_recall"] == pytest.approx(1.0)   # blobs are far apart
+    # the 20+ bucket has no source that large in this fixture
+    assert cal["buckets"][-1]["positives"] == 0
+
+
+def test_pair_rows_verdicts_and_columns():
+    from shashin.cluster.affinity import (PAIR_COLUMNS, calibrate_pairs, coser_fn,
+                                          pair_rows, pair_summary)
+    cfg, cat, emb, groups = _pair_case()
+    tiers = Tiers(cfg, TierContext.load(cfg, cat))
+    coser = coser_fn(cfg, cat, tiers)
+    cal = calibrate_pairs(cfg, emb, cat, tiers, coser, groups, fpr=0.01, seed=0, min_images=8)
+    # one cluster holds DL (D) + OutfitA + OutfitB (two U folders) -> two pair rows
+    assign = {}
+    cluster0 = ("CoserA/DL1 [30P]", "CoserA/Char1/OutfitA", "CoserA/Char1/OutfitB",
+                "CoserA/Big collection/x")
+    for c, folder in enumerate(("CoserA/Char1/OutfitC", "CoserB/Char2/OutfitD",
+                                "CoserB/Char2/OutfitE")):
+        for f in cat.images(folder):
+            assign[f.rel] = c + 1
+    for f in cat.images():
+        if f.folder in cluster0:
+            assign[f.rel] = 0
+    cl = Clustering.from_assign(assign)
+    rows = pair_rows(cfg, emb, cat, tiers, groups, cl, cal)
+    assert set(rows[0]).issuperset(PAIR_COLUMNS)
+    pair = {(r["source_folder"], r["target_folder"]): r for r in rows}
+    dl = "CoserA/DL1 [30P]"
+    a = "CoserA/Char1/OutfitA"
+    b = "CoserA/Char1/OutfitB"
+    assert pair[(dl, a)]["n"] == 3 and pair[(dl, a)]["verdict"] == "identity"
+    assert pair[(dl, a)]["bucket"] == "3"
+    assert pair[(dl, b)]["verdict"] == "weak"          # unrelated folder
+    assert pair[(dl, b)]["score"] < pair[(dl, a)]["score"]
+    assert pair[(dl, a)]["second_target"] == b and pair[(dl, a)]["margin"] != ""
+    summary = pair_summary(rows)
+    assert summary["verdicts"]["identity"]["images"] == 3
+    assert summary["pairs"] == len(rows)
+
+
 # --------------------------------------------------------------- CLI
 def test_affinity_command(tmp_path, capsys):
     from shashin.cli import main
     cfg, cat, emb, groups = _case(workdir=str(tmp_path / "work"))
     cat.save(Catalog.default_path(cfg))
     emb.save(EmbeddingSet.dir_for(cfg, "aff"))
+    # a saved clustering supplies the (D/C part, U folder) pairs
+    cl = Clustering.from_assign({r: 0 for r in emb.paths})
+    cl.save(Clustering.dir_for(cfg, "aff-final"))
     toml = tmp_path / "shashin.toml"
     toml.write_text(f'library = "{tmp_path}/lib"\nworkdir = "{tmp_path}/work"\n',
                     encoding="utf-8")
     assert main(["--config", str(toml), "affinity", "--embeddings", "aff",
-                 "--fpr", "0.02", "--k", "50"]) == 0
+                 "--fpr", "0.02", "--k", "50", "--pair-min-images", "2",
+                 "--clustering", "aff-final"]) == 0
     out = capsys.readouterr().out
     assert "tau" in out and "cross-coser" in out and "strong folders" in out
+    assert "pair score" in out and "verdicts:" in out
     folder = tmp_path / "work" / "affinity" / "aff"
-    for name in ("calibration.json", "image_match.csv", "folder_affinity.csv"):
+    for name in ("calibration.json", "image_match.csv", "folder_affinity.csv",
+                 "pair_affinity.csv"):
         assert (folder / name).is_file()
+    cal = json.loads((folder / "calibration.json").read_text(encoding="utf-8"))
+    assert "pairs" in cal and cal["pairs"]["buckets"]
+    rows = list(csv.DictReader((folder / "pair_affinity.csv").open(encoding="utf-8")))
+    assert list(rows[0].keys()) == ["source_folder", "cluster", "n", "target_folder",
+                                    "score", "threshold", "bucket", "verdict",
+                                    "second_target", "second_score", "margin"]

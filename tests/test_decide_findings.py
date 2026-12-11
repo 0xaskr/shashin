@@ -11,8 +11,8 @@ from shashin.tiers import TierContext, Tiers
 
 
 def _setup(tmp_path, rows, groups=None, clusters=None, label=None, multi_set=(),
-           exclude=()):
-    cfg = make_cfg(tmp_path, exclude=exclude)
+           exclude=(), ad_patterns=()):
+    cfg = make_cfg(tmp_path, exclude=exclude, ad_patterns=ad_patterns)
     cat = make_cat(cfg, rows)
     tiers = Tiers(cfg, TierContext.from_catalog(cat, set(multi_set or ())))
     pg = make_groups(groups or {})
@@ -34,6 +34,27 @@ def _img_rows(n, folder, prefix="p", extra=None, start=1):
 
 
 # --------------------------------------------------------------------- B1/M8
+def test_advert_images_never_become_a_set_or_follow_one(tmp_path):
+    rows = {UF + "/1.jpg": {"hash": "u1"}, UF + "/2.jpg": {"hash": "u2"},
+            UF + "/3.jpg": {"hash": "u3"},
+            DL + "/a.jpg": {"hash": "a"},
+            DL + "/ewm_123.jpg": {"hash": "ad1"},
+            UF2 + "/ewm_123.jpg": {"hash": "ad2"}}
+    clusters = {0: [UF + "/1.jpg", UF + "/2.jpg", UF + "/3.jpg", DL + "/a.jpg",
+                    DL + "/ewm_123.jpg", UF2 + "/ewm_123.jpg"]}
+    cfg, cat, tiers, pg, dec, cl = _setup(tmp_path, rows, clusters=clusters,
+                                          ad_patterns=[r"^ewm_"])
+    for d in dec.sets:
+        assert not any("ewm_" in r for r in d.photographs)
+        assert not any("ewm_" in r for r in d.bring)
+        assert not any("ewm_" in r for r in d.bring_media)
+    plan = _build((cfg, cat, tiers, pg, dec, cl),
+                  audit={"adverts": [DL + "/ewm_123.jpg", UF2 + "/ewm_123.jpg"]})
+    sim = simulate(plan, cat)
+    assert not sim.refused
+    assert sim.final_of(DL + "/ewm_123.jpg")[0] == "quar"
+
+
 def test_b1_a_source_folder_follows_its_set_with_videos_and_leftovers(tmp_path):
     rows = {
         UF + "/a.jpg": {"hash": "u1"}, UF + "/b.jpg": {"hash": "u2"},

@@ -107,14 +107,28 @@ def empty_folder_rmdirs(empty_folders: Iterable[str], emptying_units: Iterable[s
     units = [P.rel(u) for u in emptying_units if u]
     created_keys = {P.key(c) for c in created if c}
     dir_keys = {P.key(d) for d in dir_op_sources if d}
+    bad_dirs = {P.rel(c) for c in created if c} | {P.rel(d) for d in dir_op_sources if d}
     out: list[Op] = []
-    for folder in sorted({P.rel(f) for f in empty_folders if f}, key=lambda f: (-len(P.parts(f)), f)):
+    dropped: set[str] = set()
+    cands = []
+    for folder in sorted({P.rel(f) for f in empty_folders if f},
+                         key=lambda f: (-len(P.parts(f)), f)):
         if not folder or P.key(folder) in created_keys or P.key(folder) in dir_keys:
             continue
         if excluded(folder):
             continue
         if not any(P.key(folder) == P.key(u) or P.is_under(folder, u) or P.is_under(u, folder)
                    for u in units):
+            continue
+        cands.append(folder)
+    for folder in cands:                     # deepest first
+        # a parent can only go when every child directory goes too: a created or
+        # directory-op (name-fix/relocate) child stays until a later batch
+        blocked = any(P.key(b) != P.key(folder) and P.is_under(b, folder) for b in bad_dirs)
+        blocked = blocked or any(P.is_under(c, folder) and P.key(c) != P.key(folder)
+                                 for c in dropped)
+        if blocked:
+            dropped.add(P.key(folder))
             continue
         out.append(Op("rmdir", folder, folder, role="dir"))
     return out
@@ -283,15 +297,43 @@ def _strip_prefix(stem: str) -> str:
     return s if s else stem
 
 
-def _number_names(names: list[str], digits_min: int) -> list[str]:
-    """``[n1, n2, ...]`` -> ``["001_n1", "002_n2", ...]`` (stem prefix stripped)."""
+def _number_names(names: list[str], digits_min: int,
+                  strip_prefix: bool = True) -> list[str]:
+    """``[n1, n2, ...]`` -> ``["001_n1", "002_n2", ...]``.
+
+    A running prefix is stripped only when the folder really has one (the caller
+    decides from ``order.split_prefix``); a four-digit year is never stripped (O2).
+    """
     n = len(names)
     digits = max(int(digits_min), len(str(n)))
     out = []
     for i, name in enumerate(names, 1):
         stem, ext = P.stem(name), P.suffix(name)
-        out.append(f"{i:0{digits}d}_{_strip_prefix(stem)}{ext}")
+        if strip_prefix:
+            m = _PREFIX_RE.match(stem)
+            if m:
+                run = re.match(r"^\d+", stem)
+                run = run.group(0) if run else ""
+                is_year = len(run) == 4 and run.isdigit() and 1900 <= int(run) <= 2100
+                if not is_year:
+                    stripped = _PREFIX_RE.sub("", stem)
+                    if stripped:
+                        stem = stripped
+        out.append(f"{i:0{digits}d}_{stem}{ext}")
     return out
+
+
+def _running_prefix_detected(names: list[str]) -> bool:
+    """True when most stems share a running number prefix (order.py's detection)."""
+    try:
+        from ..order import split_prefix
+    except Exception:  # noqa: BLE001
+        return False
+    try:
+        has, _rest, _pre = split_prefix([P.stem(n) for n in names])
+    except Exception:  # noqa: BLE001
+        return False
+    return bool(has)
 
 
 # --------------------------------------------------------------------------- builder
@@ -333,6 +375,8 @@ class _Builder:
         self._sidecars_taken: set[str] = set()
         self.video_twins: list[dict] = []
         self.planned_videos: dict[str, str] = {}    # key(dst) -> source rel of the arrival
+        self.video_groups: dict[str, str] = {}      # video rel -> dups.csv component root
+        self.order_mod = None
         self._review_seen: set[tuple] = set()
 
     # ------------------------------------------------------------------ review
@@ -525,14 +569,90 @@ class _Builder:
         span = (max(ts) - min(ts)).total_seconds()
         return span >= max(60.0, 2.0 * len(ts)) or len(ts) < 3
 
-    def _order_members(self, members: list[_Member], folder: str) -> tuple[list[_Member], str, str]:
-        """(ordered members, decision, analyze verdict) for one folder.
+    def _folder_has_prefix(self, names: list[str]) -> bool:
+        """O2: strip a running prefix only when the folder really has one."""
+        return _running_prefix_detected(names)
+
+    def _series_blocks(self, names: list[str], meta: dict, order: list[str]) -> list[list[str]]:
+        """Series blocks of a folder, from the same rules ``order.analyze`` uses.
+
+        The blocks are computed on the *final member names* before any ordering, so
+        the review can check that the plan really keeps them contiguous (O1). Anything
+        the parser cannot place becomes a one-file block.
+        """
+        om = self.order_mod
+        if om is None:
+            return [[n] for n in order]
+        try:
+            browse = sorted(names, key=om.natural_key)
+            stems = [os.path.splitext(n)[0] for n in browse]
+            has_prefix, rests, _ = om.split_prefix(stems)
+            min_series = int(getattr(getattr(self.cfg, "order", None), "min_series", 3))
+            fam_of: dict[str, str] = {}
+            idx_of: dict[str, int] = {}
+            for n, r in zip(browse, rests):
+                fam, idx = om.parse(r)
+                if idx is not None:
+                    fam_of[n], idx_of[n] = fam, idx
+            fams: dict[str, list[str]] = defaultdict(list)
+            for n in browse:
+                if n in idx_of:
+                    fams[fam_of[n]].append(n)
+            loose = [n for n in browse if n not in idx_of]
+            for f in [f for f, v in fams.items() if len(v) < min_series]:
+                loose.extend(fams.pop(f))
+            series: list[list[str]] = []
+            for fam, members in fams.items():
+                idxs = [idx_of[n] for n in members]
+                if len(set(idxs)) == len(idxs):
+                    series.append(members)
+                    continue
+                byc: dict[tuple, list[str]] = defaultdict(list)
+                for n in members:
+                    byc[om.camera_class(meta.get(n, {}))].append(n)
+                if len(byc) >= 2 and all(len({idx_of[n] for n in v}) == len(v)
+                                        for v in byc.values()):
+                    series.extend(byc.values())
+                    continue
+                if has_prefix:
+                    runs, cur, seen = [], [], set()
+                    for n in members:
+                        if idx_of[n] in seen:
+                            runs.append(cur)
+                            cur, seen = [], set()
+                        cur.append(n)
+                        seen.add(idx_of[n])
+                    runs.append(cur)
+                    big = [r for r in runs if len(r) >= min_series]
+                    if len(big) >= 2 and sum(len(r) for r in big) >= 0.9 * len(members):
+                        series.extend(big)
+                        for r in runs:
+                            if len(r) < min_series:
+                                loose.extend(r)
+                        continue
+                series.append(members)               # ambiguous: keep as one block
+            blocks = [[n for n in b if n in names] for b in series]
+            blocks = [b for b in blocks if b]
+            loose = [n for n in loose if n in names]
+            # blocks keep their browse order; loose files become one-file blocks at
+            # their browse position
+            pos = {n: i for i, n in enumerate(browse)}
+            out: list[list[str]] = [[n] for n in loose] + blocks
+            out.sort(key=lambda b: min(pos.get(n, 1 << 30) for n in b))
+            return out
+        except Exception:  # noqa: BLE001
+            return [[n] for n in order]
+
+    def _order_members(self, members: list[_Member],
+                       folder: str) -> tuple[list[_Member], str, str, list[list[_Member]]]:
+        """(ordered members, decision, analyze verdict, series blocks).
 
         Base order keeps the target's own order (catalog order) first and appends the
-        brought files as one block per source folder, so two series are never
-        interleaved. Real capture times win over that; ``analyze`` supplies the verdict
-        and, for a mechanical ``fix``, the corrected order. ``review``/``gated``
-        folders keep their current order.
+        brought files as one block per source folder. ``analyze`` supplies the verdict
+        and, for a mechanical ``fix``, the corrected order. Real capture times sort
+        *inside* a series block only: the blocks keep their browse order, so a series
+        is never interleaved (owner rule, O1). ``review``/``gated`` folders keep their
+        current order.
         """
         def blocks_of(ms: list[_Member]) -> list[list[_Member]]:
             target = [m for m in ms if m.in_target]
@@ -549,6 +669,8 @@ class _Builder:
                                      key=lambda m: _natural_key(m.order_name)))
             return blocks
 
+        if self.order_mod is None:
+            self.order_mod = _try_import("order")
         blocks = blocks_of(members)
         base = [m for b in blocks for m in b]
         names = [m.order_name for m in base]
@@ -561,20 +683,48 @@ class _Builder:
         verdict = str(self._result(res, "decision", "") or "").lower()
         order = _list_field(res, "order") if res is not None else []
         self.analyze_decisions[folder] = verdict
+        by_name = {m.order_name: m for m in base}
+        series_names = self._series_blocks(names, {m.order_name: self._meta_of(m.order_name, m.src)
+                                                   for m in base}, order or names)
+        series_members = [[by_name[n] for n in b if n in by_name] for b in series_names]
+        series_members = [b for b in series_members if b]
+        seen_ids: set[int] = set()
+        for b in series_members:
+            for m in b:
+                seen_ids.add(id(m))
+        for m in base:                              # defensive: never lose a member
+            if id(m) not in seen_ids:
+                series_members.append([m])
 
         if verdict in KEEP_ANALYZE:
             # the order gate says "keep this order": never re-order, only renumber
-            return base, "keep", verdict
-        if self._all_real_times(base):
-            base_sorted = sorted(base, key=lambda m: ((self.cat.get(m.src).taken or ""),
-                                                      _natural_key(m.order_name)))
-            return base_sorted, "renumber", verdict
+            return base, "keep", verdict, blocks
+        all_times = self._all_real_times(base)
         if verdict == "fix" and order:
             pos = {n: i for i, n in enumerate(order)}
             if all(m.order_name in pos for m in base):
-                ordered = sorted(base, key=lambda m: pos[m.order_name])
-                return ordered, "renumber", verdict
-        return base, "renumber", verdict
+                ordered: list[_Member] = []
+                for block in sorted(series_members,
+                                    key=lambda b: min(pos.get(m.order_name, 1 << 30)
+                                                      for m in b)):
+                    if all_times:
+                        ordered.extend(sorted(block, key=lambda m: (
+                            self.cat.get(m.src).taken or "",
+                            _natural_key(m.order_name))))
+                    else:
+                        ordered.extend(sorted(block,
+                                              key=lambda m: pos.get(m.order_name, 1 << 30)))
+                return ordered, "renumber", verdict, series_members
+        # O1: the series blocks keep their browse order, so a series never
+        # interleaves; real capture times sort only inside one block
+        ordered = []
+        for block in series_members:
+            if all_times:
+                ordered.extend(sorted(block, key=lambda m: (
+                    self.cat.get(m.src).taken or "", _natural_key(m.order_name))))
+            else:
+                ordered.extend(sorted(block, key=lambda m: _natural_key(m.order_name)))
+        return ordered, "renumber", verdict, series_members
 
     # ================================================================== planning
     def run(self) -> Plan:
@@ -726,36 +876,52 @@ class _Builder:
         groups: dict[str, set[str]] = defaultdict(set)
         for rel in list(parent):
             groups[find(rel)].add(rel)
+        self.video_groups = {rel: root for root, members in groups.items() for rel in members}
         for root in sorted(groups):
             members = sorted(groups[root])
             if len(members) < 2:
                 continue
-            keeper = max(members, key=lambda r: (votes[r], RANK.get(self._tier(P.parent(r)), 0), r))
-            # deterministic: prefer the most often ranked better, then the better tier
-            best_tier = max(members, key=lambda r: (votes[r], r))
-            keeper = best_tier
+            why = ""
             kinds = sorted({v.kind for v in dups if v.a in members or v.b in members})
+            has_reencode = "reencode" in kinds
+            group_votes = Counter({r: votes[r] for r in members})
+            u_members = [r for r in members if self._tier(P.parent(r)) == U]
+            if has_reencode:
+                # V1: only a strictly better re-encode (dedup's keeper) replaces a
+                # user copy; votes are the dedup witness, no path override
+                keeper = max(members, key=lambda r: (group_votes[r], r))
+            else:
+                # V1: identical / metadata-only -> keep the user-folder copy, with
+                # its .xmp; no swap into a user folder
+                keeper = max(u_members, key=lambda r: (group_votes[r], r)) if u_members \
+                    else max(members, key=lambda r: (group_votes[r], r))
             why = f"video duplicate ({', '.join(kinds)})"
+            keeper_tier = self._tier(P.parent(keeper))
             u_copies = [r for r in members if r != keeper and self._tier(P.parent(r)) == U]
             dc_copies = [r for r in members if r != keeper
                          and self._tier(P.parent(r)) in (D, C)]
-            keeper_tier = self._tier(P.parent(keeper))
-            if keeper_tier in (D, C) and u_copies:
-                # the better copy takes the place and name of the worst user-folder copy
+            if has_reencode and keeper_tier in (D, C) and u_copies:
+                # the better re-encode takes the place and name of the user copy
                 hub = sorted(u_copies)[0]
                 if not self._claim(hub, "dup-video"):
+                    continue
+                if not self._claim(keeper, "dup-video"):
                     continue
                 dst = self._video_dst(keeper, P.parent(hub), "dup-video",
                                       name=P.name(hub))
                 it = self._intent("dup-video", P.parent(hub),
-                                  f"{why}; the better copy takes the user-folder copy's place",
-                                  "confirm")
+                                  f"{why}; the better re-encode takes the user-folder copy's "
+                                  f"place", "confirm")
                 it.moves.append(self._quarantine(hub, keeper))
                 if dst:
                     it.moves.append(_Move(src=keeper, dst=dst, keeper_src=None))
                     self.file_after[keeper] = dst
                 u_copies = [r for r in u_copies if r != hub]
-            for rel in dc_copies + [r for r in u_copies if P.key(P.parent(r)) == P.key(P.parent(keeper))]:
+            else:
+                # the keeper stays where it is; plan it only once (V3)
+                self._claim(keeper, "dup-video")
+            for rel in dc_copies + [r for r in u_copies
+                                    if P.key(P.parent(r)) == P.key(P.parent(keeper))]:
                 self._add("dup-video", P.parent(rel), self._quarantine(rel, keeper),
                           f"{why}; kept {P.name(keeper)}")
             for rel in u_copies:
@@ -876,7 +1042,8 @@ class _Builder:
         for sd in sets:
             replaced = {P.rel(r) for r in sd.replace.values()}
             for p in sd.photographs:
-                better = [P.rel(r) for r in sd.replace if _photo(self.groups, P.rel(r)) == p]
+                better = [P.rel(r) for r in sd.replace
+                          if _photo(self.groups, P.rel(r)) == p]
                 if better:
                     b = sorted(better)[0]
                     rpl = P.rel(sd.replace[b])
@@ -941,13 +1108,15 @@ class _Builder:
         if not members and not plan.videos:
             return plan
 
-        ordered, decision, verdict = self._order_members(members, folder_pre)
+        ordered, decision, verdict, series_blocks = self._order_members(members, folder_pre)
         plan.members = ordered
         plan.decision = decision
         plan.analyze = verdict
         n = len(ordered)
         digits = int(getattr(getattr(self.cfg, "plan", None), "prefix_digits", 3))
-        new_names = _number_names([m.order_name for m in ordered], digits)
+        strip_prefix = self._folder_has_prefix([m.order_name for m in ordered])
+        new_names = _number_names([m.order_name for m in ordered], digits,
+                                  strip_prefix=strip_prefix)
         for m, new in zip(ordered, new_names):
             m.why = new
         plan.order_names = new_names
@@ -955,14 +1124,13 @@ class _Builder:
             self.order_decisions[folder_pre] = "keep"
         else:
             self.order_decisions[folder_pre] = "renumber"
-        if decision == "renumber" and verdict not in KEEP_ANALYZE:
-            blocks = self._blocks(ordered)
-            if len(blocks) > 1 or (blocks and len(blocks[0]) >= 2):
-                for b in blocks:
-                    if len(b) >= 2:
-                        rels = [m.src for m in b]
-                        self.series.append(rels)
-                        self.series_by_folder[folder_pre].append(rels)
+            # O1: store the series computed BEFORE ordering, so review check 9
+            # compares against the real blocks instead of runs cut from the final order
+            for b in series_blocks:
+                if len(b) >= 2:
+                    rels = [m.src for m in b]
+                    self.series.append(rels)
+                    self.series_by_folder[folder_pre].append(rels)
         return plan
 
     @staticmethod
@@ -1064,17 +1232,15 @@ class _Builder:
         if src is None or occ is None:
             self.planned_videos[key] = P.rel(rel)
             return dst
-        twin = ""
-        if occ.kind == "video":
-            if src.size and occ.size and src.size == occ.size:
-                twin = "same-size"
-            elif (src.duration and occ.duration
-                  and abs(src.duration - occ.duration) <= 1.0):
-                twin = "same-duration"
-        if twin:
+        # V2: a *twin* is decided only by membership in the dups.csv groups, never
+        # by a size/duration heuristic (264 same-name pairs match heuristically, 220
+        # of them are different videos)
+        src_root = self.video_groups.get(P.rel(rel))
+        occ_root = self.video_groups.get(P.rel(occ.rel))
+        if src_root and occ_root and src_root == occ_root:
             self.video_twins.append({
                 "source": P.rel(rel), "target_folder": P.join(folder),
-                "occupant": occ.rel, "cause": twin,
+                "occupant": occ.rel, "cause": "dups-csv",
                 "source_size": src.size, "occupant_size": occ.size,
                 "source_duration": round(src.duration, 3),
                 "occupant_duration": round(occ.duration, 3)})
@@ -1264,7 +1430,9 @@ class _Builder:
                 by_name = {P.name(cur_of[f.rel]): f.rel for f in images}
                 ordered = [by_name[n] for n in order if n in by_name]
                 ordered += [f.rel for f in images if f.rel not in set(ordered)]
-                new_names = _number_names([P.name(cur_of[r]) for r in ordered], digits)
+                strip_prefix = self._folder_has_prefix(names)
+                new_names = _number_names([P.name(cur_of[r]) for r in ordered], digits,
+                                          strip_prefix=strip_prefix)
                 it = self._intent("order-fix", folder,
                                   "folder order does not follow the publisher numbering")
                 for rel, new in zip(ordered, new_names):
@@ -1282,16 +1450,12 @@ class _Builder:
                     self.file_after[rel] = dst
                 if it.moves:
                     self.order_decisions[folder] = "renumber"
-                    series = _list_field(res, "series")
-                    if series and len(series) >= 2:
-                        for s in series:
-                            if isinstance(s, (list, tuple)) and len(s) >= 2 \
-                                    and all(isinstance(x, str) for x in s):
-                                rels = [by_name.get(x, "") for x in s]
-                                rels = [r for r in rels if r]
-                                if len(rels) >= 2:
-                                    self.series.append(rels)
-                                    self.series_by_folder[folder].append(rels)
+                    # O1: the series are the ones order.analyze found, before ordering
+                    for b in self._series_blocks(names, meta, order or names):
+                        rels = [by_name[n] for n in b if n in by_name]
+                        if len(rels) >= 2:
+                            self.series.append(rels)
+                            self.series_by_folder[folder].append(rels)
             elif verdict in ("review", "gated", "ambiguous"):
                 self.order_decisions[folder] = "keep" if verdict != "ambiguous" else "review"
 
@@ -1761,6 +1925,7 @@ class _Builder:
         extra_meta = {
             "clusters_split_by_coser": int(getattr(self.decisions, "split_clusters", 0) or 0),
             "affinity_gate": dict(getattr(self.decisions, "affinity_stats", {}) or {}),
+            "resolve": dict(getattr(self.decisions, "resolve_stats", {}) or {}),
         }
         # the review recomputes every summary number; a new number may only live in
         # the summary once plan.review whitelists it, otherwise it goes top-level

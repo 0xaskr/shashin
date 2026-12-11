@@ -39,6 +39,7 @@ from .. import paths as P
 from ..embed.base import EmbeddingSet
 from ..tiers import C, D, Tiers, TierContext
 from .base import Clustering
+from .constraints import folder_rng_seed
 
 IMAGE_COLUMNS = ["rel", "folder", "coser", "best_u_folder", "best_cos",
                  "second_u_folder", "second_cos", "identity_partner"]
@@ -48,6 +49,12 @@ FOLDER_COLUMNS = ["folder", "tier", "coser", "n_images", "matched", "top1_folder
 POSITIVE_QUANTILES = (1, 5, 10, 25, 50, 75)
 NEGATIVE_QUANTILES = (50, 75, 90, 95, 98, 99, 99.5)
 ROUND = 5
+PAIR_MIN_IMAGES = 8          # calibration: only U folders with at least this many images
+PAIR_BUCKETS = (2, 3, 5, 8, 13, 20)   # source-part sizes; the last bucket is 20+
+PAIR_TOP = 3
+PAIR_COLUMNS = ["source_folder", "cluster", "n", "target_folder", "score", "threshold",
+                "bucket", "verdict", "second_target", "second_score", "margin"]
+VERDICTS = ("identity", "strong", "weak")
 
 
 # ----------------------------------------------------------------------- coser
@@ -440,15 +447,19 @@ def _summary(calibration: dict, image_rows, folder_rows, agreement: dict, info: 
 # ------------------------------------------------------------------- build
 def build_affinity(cfg, emb: EmbeddingSet, catalog, photo_groups: dict[str, str] | None = None,
                    fpr: float = 0.02, k: int = 50, clustering_name: str = "final",
-                   device: str = "auto", clustering=None) -> dict:
-    """Calibrate, match every D/C image and aggregate per D/C folder.
+                   device: str = "auto", clustering=None,
+                   pair_fpr: float = 0.01, pair_seed: int = 0,
+                   pair_min_images: int = PAIR_MIN_IMAGES) -> dict:
+    """Calibrate, match every D/C image, aggregate per D/C folder and score folder pairs.
 
-    ``clustering`` may be passed directly (tests); otherwise the summary loads
-    ``<workdir>/clusterings/<clustering_name>/`` when it exists.
+    ``clustering`` may be passed directly (tests); otherwise the pair rows and the
+    summary load ``<workdir>/clusterings/<clustering_name>/`` when it exists.
     """
     from .truth import load_truth
     if not 0.0 < fpr < 1.0:
         raise ValueError(f"fpr must be in (0, 1), got {fpr}")
+    if not 0.0 < pair_fpr < 1.0:
+        raise ValueError(f"pair fpr must be in (0, 1), got {pair_fpr}")
     ctx = TierContext.load(cfg, catalog)
     tiers = Tiers(cfg, ctx)
     truth = load_truth(cfg, catalog)
@@ -463,15 +474,22 @@ def build_affinity(cfg, emb: EmbeddingSet, catalog, photo_groups: dict[str, str]
     image_rows, info = _image_rows(cfg, emb, catalog, tiers, coser, group_of, k, device)
     folder_rows = _folder_rows(image_rows, tau, coser)
 
-    if clustering is not None:
-        agreement = _agreement(clustering, folder_rows, image_rows, truth)
+    loaded = clustering
+    if loaded is None:
+        path = Clustering.dir_for(cfg, clustering_name)
+        if os.path.isdir(path):
+            loaded = Clustering.load(path)
+    if loaded is not None:
+        agreement = _agreement(loaded, folder_rows, image_rows, truth)
     else:
         agreement = {"available": False, "folders_compared": 0, "folders_agree": 0,
                      "images_compared": 0, "images_agree": 0}
-        path = Clustering.dir_for(cfg, clustering_name)
-        if os.path.isdir(path):
-            agreement = _agreement(Clustering.load(path), folder_rows, image_rows, truth)
     agreement["clustering"] = clustering_name
+
+    pair_cal = calibrate_pairs(cfg, emb, catalog, tiers, coser, group_of,
+                               fpr=pair_fpr, seed=pair_seed, min_images=pair_min_images)
+    prows = (pair_rows(cfg, emb, catalog, tiers, group_of, loaded, pair_cal)
+             if loaded is not None else [])
 
     report = dict(stats["report"])
     report.update({
@@ -483,10 +501,240 @@ def build_affinity(cfg, emb: EmbeddingSet, catalog, photo_groups: dict[str, str]
         "calibration_images": calibration["calibration_images"],
         "calibration_positive_images": int(stats["report"]["positives"]["n"]),
         "dropped_negatives": calibration.get("dropped_negatives", 0),
+        "pairs": {**pair_cal, "rows": len(prows), "summary": pair_summary(prows)},
     })
     return {"calibration": report, "image_rows": image_rows, "folder_rows": folder_rows,
+            "pair_rows": prows, "pair_calibration": pair_cal,
             "summary": _summary(stats, image_rows, folder_rows, agreement, info),
             "agreement": agreement}
+
+
+# ------------------------------------------------------------------- pair score
+def pair_row_scores(source: np.ndarray, source_groups: np.ndarray,
+                    target: np.ndarray, target_groups: np.ndarray,
+                    top: int = PAIR_TOP) -> np.ndarray:
+    """Per source image: mean of its top-``top`` cosines to the target images.
+
+    Neighbours that are verified copies of the same photograph (same group id, and a
+    real group: -1 never matches) are skipped, so the score measures *set* similarity.
+    """
+    n = len(source)
+    if n == 0 or len(target) == 0:
+        return np.full(n, -1.0, np.float64)
+    sims = np.asarray(source, np.float32) @ np.asarray(target, np.float32).T
+    same = (source_groups[:, None] == target_groups[None, :]) & \
+           (source_groups[:, None] >= 0) & (target_groups[None, :] >= 0)
+    sims[same] = -np.inf
+    finite = np.isfinite(sims)
+    k = max(1, min(int(top), sims.shape[1]))
+    idx = np.argsort(-np.where(finite, sims, 0.0), axis=1)[:, :k]
+    take = np.take_along_axis(np.where(finite, sims, np.nan), idx, axis=1)
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)   # rows with no usable neighbour
+        out = np.nanmean(take, axis=1)
+    return np.where(np.isfinite(out), out, -1.0).astype(np.float64)
+
+
+def _part_score(row_scores: np.ndarray, rows=None) -> float:
+    """Score of one source part: median of its per-image means (rows = subsample)."""
+    if len(row_scores) == 0:
+        return -1.0
+    vals = row_scores if rows is None else row_scores[np.asarray(rows)]
+    return float(np.median(vals)) if len(vals) else -1.0
+
+
+def _bucket_of(n: int) -> str | None:
+    if n < PAIR_BUCKETS[0]:
+        return None
+    hit = None
+    for b in PAIR_BUCKETS:
+        if n >= b:
+            hit = b
+    return "20+" if hit == PAIR_BUCKETS[-1] else str(hit)
+
+
+def _subsample(n: int, size: int, seed: int, name: str) -> np.ndarray:
+    rng = np.random.default_rng(folder_rng_seed(seed, name))
+    return np.sort(rng.choice(n, size=min(size, n), replace=False))
+
+
+def _u_folder_map(catalog, valid: dict[str, int], tiers: Tiers,
+                  min_images: int = 0) -> dict[str, list[str]]:
+    folders: dict[str, list[str]] = defaultdict(list)
+    for f in catalog.images():
+        if f.rel in valid and tiers.of(f.folder) == "U":
+            folders[f.folder].append(f.rel)
+    return {k: sorted(v) for k, v in sorted(folders.items()) if len(v) >= min_images}
+
+
+def _group_vectors(emb, rels, group_of, group_code: dict[str, int]):
+    vec = np.asarray(emb.vectors[[emb.row(r) for r in rels]], np.float32)
+    groups = np.asarray([group_code.setdefault(group_of.get(r, "\0" + r), len(group_code))
+                         for r in rels], np.int64)
+    return vec, groups
+
+
+def calibrate_pairs(cfg, emb, catalog, tiers: Tiers, coser, group_of,
+                    fpr: float = 0.01, seed: int = 0,
+                    min_images: int = PAIR_MIN_IMAGES) -> dict:
+    """Threshold per source-size bucket, calibrated on random halves of U folders.
+
+    ``score(A -> B)`` for the two halves of the same folder is the positive class; other
+    U folders of the same coser are hard negatives, folders of other cosers are reported
+    separately. Only owner *leaf* folders are calibrated on: a parent U folder and its U
+    subfolder hold near-identical content and would pollute the hard negatives. For
+    every bucket in ``PAIR_BUCKETS`` a subsample of A of that size is scored, so the
+    threshold matches the number of images a D/C part contributes.
+    """
+    from .constraints import owner_leaf_folders
+    valid = _valid_rows(emb)
+    leaf = owner_leaf_folders(cfg, catalog)
+    folders = {}
+    for folder, rels in leaf.items():
+        rels = sorted(r for r in rels if r in valid)
+        if len(rels) >= max(int(min_images), PAIR_BUCKETS[0]):
+            folders[folder] = rels
+    group_code: dict[str, int] = {}
+    folder_coser = {f: coser(f) for f in folders}
+    positives: dict[str, list[float]] = defaultdict(list)
+    same_neg: dict[str, list[float]] = defaultdict(list)
+    cross_neg: dict[str, list[float]] = defaultdict(list)
+    half_rng_seed = 0
+    for folder, rels in folders.items():
+        rng = np.random.default_rng(folder_rng_seed(seed + half_rng_seed, "half|" + folder))
+        perm = rng.permutation(len(rels))
+        h = len(rels) // 2
+        a_rels = [rels[int(i)] for i in perm[:h]]
+        b_rels = [rels[int(i)] for i in perm[h:]]
+        if len(a_rels) < PAIR_BUCKETS[0] or not b_rels:
+            continue
+        a_vec, a_groups = _group_vectors(emb, a_rels, group_of, group_code)
+        cache: dict[str, np.ndarray] = {}
+
+        def rows_to(target_rel_list) -> np.ndarray:
+            key = target_rel_list[0]
+            if key not in cache:
+                t_vec, t_groups = _group_vectors(emb, target_rel_list, group_of, group_code)
+                cache[key] = pair_row_scores(a_vec, a_groups, t_vec, t_groups)
+            return cache[key]
+
+        positive_rows = rows_to(b_rels)
+        same_targets = [t for t in folders
+                        if t != folder and folder_coser[t] == folder_coser[folder]]
+        cross_pool = [t for t in folders
+                      if t != folder and folder_coser[t] != folder_coser[folder]]
+        if cross_pool:
+            crng = np.random.default_rng(folder_rng_seed(seed + half_rng_seed, "cross|" + folder))
+            take = crng.choice(len(cross_pool), size=min(3, len(cross_pool)), replace=False)
+            cross_targets = [cross_pool[int(i)] for i in sorted(take)]
+        else:
+            cross_targets = []
+        for bucket in PAIR_BUCKETS:
+            label = "20+" if bucket == PAIR_BUCKETS[-1] else str(bucket)
+            if len(a_rels) < bucket:
+                continue
+            rows = _subsample(len(a_rels), bucket, seed, f"bucket:{bucket}|{folder}")
+            positives[label].append(_part_score(positive_rows, rows))
+            for target in same_targets:
+                same_neg[label].append(_part_score(rows_to(folders[target]), rows))
+            for target in cross_targets:
+                cross_neg[label].append(_part_score(rows_to(folders[target]), rows))
+
+    def thr_from(neg: list[float], fpr_: float) -> float:
+        if not neg:
+            return 1.0
+        allow = int(np.floor(fpr_ * len(neg) + 1e-9))
+        allow = min(allow, len(neg) - 1)
+        return float(np.sort(neg)[len(neg) - allow - 1])
+
+    buckets = []
+    for bucket in PAIR_BUCKETS:
+        label = "20+" if bucket == PAIR_BUCKETS[-1] else str(bucket)
+        neg = same_neg.get(label, [])
+        pos = positives.get(label, [])
+        cneg = cross_neg.get(label, [])
+        thr = thr_from(neg, fpr)
+        buckets.append({
+            "bucket": label, "min_images": bucket,
+            "threshold": round(thr, 4),
+            "positive_recall": round(float(np.mean(np.asarray(pos) >= thr)), 4) if pos else 0.0,
+            "same_coser_fpr": round(float(np.mean(np.asarray(neg) > thr)), 4) if neg else 0.0,
+            "cross_coser_fpr": round(float(np.mean(np.asarray(cneg) > thr)), 4) if cneg else 0.0,
+            "positives": len(pos), "same_negatives": len(neg), "cross_negatives": len(cneg),
+        })
+    return {"fpr": fpr, "seed": seed, "min_images": min_images,
+            "folders": len(folders), "buckets": buckets}
+
+
+def _pair_thresholds(pair_cal: dict) -> dict[str, float]:
+    return {b["bucket"]: b["threshold"] for b in pair_cal["buckets"]}
+
+
+def pair_rows(cfg, emb, catalog, tiers: Tiers, group_of, clustering,
+              pair_cal: dict, min_images: int = PAIR_MIN_IMAGES) -> list[dict]:
+    """Every (D/C folder part, U folder) pair a clustering holds, scored and judged."""
+    valid = _valid_rows(emb)
+    folder_rels = _u_folder_map(catalog, valid, tiers, 0)
+    group_code: dict[str, int] = {}
+    thresholds = _pair_thresholds(pair_cal)
+    cluster_folders: dict[int, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
+    for rel, c in clustering.assign.items():
+        if c < 0 or rel not in valid:
+            continue
+        folder = rel.rsplit("/", 1)[0] if "/" in rel else ""
+        cluster_folders[int(c)][folder].append(rel)
+    rows: list[dict] = []
+    for cluster in sorted(cluster_folders):
+        parts = cluster_folders[cluster]
+        u_folders = [f for f in parts if tiers.of(f) == "U" and folder_rels.get(f)]
+        dc_folders = [f for f in parts if tiers.of(f) in (D, C)]
+        if not u_folders or not dc_folders:
+            continue
+        for source in sorted(dc_folders):
+            src_rels = sorted(parts[source])
+            n = len(src_rels)
+            s_vec, s_groups = _group_vectors(emb, src_rels, group_of, group_code)
+            src_groups = {group_of[r] for r in src_rels if r in group_of}
+            scores: dict[str, float] = {}
+            for target in u_folders:
+                t_vec, t_groups = _group_vectors(emb, folder_rels[target], group_of, group_code)
+                scores[target] = _part_score(pair_row_scores(s_vec, s_groups, t_vec, t_groups))
+            ranked = sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))
+            bucket = _bucket_of(n)
+            threshold = thresholds.get(bucket) if bucket else None
+            for target, score in ranked:
+                others = [(s2, t2) for t2, s2 in ranked if t2 != target]
+                second_score, second_target = (others[0] if others else (None, None))
+                identity = bool(src_groups & {group_of[r] for r in folder_rels[target]
+                                              if r in group_of})
+                if identity:
+                    verdict = "identity"
+                elif threshold is not None and score >= threshold:
+                    verdict = "strong"
+                else:
+                    verdict = "weak"
+                rows.append({
+                    "source_folder": source, "cluster": cluster, "n": n,
+                    "target_folder": target, "score": round(score, 4),
+                    "threshold": "" if threshold is None else round(threshold, 4),
+                    "bucket": bucket or "",
+                    "verdict": verdict,
+                    "second_target": second_target or "",
+                    "second_score": "" if second_score is None else round(second_score, 4),
+                    "margin": "" if second_score is None else round(score - second_score, 4),
+                })
+    rows.sort(key=lambda r: (r["cluster"], r["source_folder"], -r["score"]))
+    return rows
+
+
+def pair_summary(rows: list[dict]) -> dict:
+    """Verdict counts, counted per pair and weighted by the source-part images."""
+    counts = {v: {"rows": 0, "images": 0} for v in VERDICTS}
+    for row in rows:
+        counts[row["verdict"]]["rows"] += 1
+        counts[row["verdict"]]["images"] += int(row["n"])
+    return {"pairs": len(rows), "verdicts": counts}
 
 
 # ------------------------------------------------------------------- reports
@@ -512,6 +760,13 @@ def write_affinity(result: dict, folder: str) -> list[str]:
         w.writeheader()
         w.writerows(result["folder_rows"])
     files.append(fp)
+
+    pp = os.path.join(folder, "pair_affinity.csv")
+    with open(pp, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=PAIR_COLUMNS, extrasaction="ignore")
+        w.writeheader()
+        w.writerows(result.get("pair_rows", []))
+    files.append(pp)
     return files
 
 
@@ -544,4 +799,20 @@ def summary_text(result: dict) -> str:
                      f"({final['images_agree'] / final['images_compared']:.1%})")
     else:
         lines.append(f"top1 vs final clustering ({final.get('clustering')}): not available")
+    pairs = c.get("pairs") or {}
+    if pairs:
+        lines.append(f"pair score (clustering {final.get('clustering')}): "
+                     f"{pairs.get('rows', 0)} (D/C part, U folder) pairs, fpr {pairs.get('fpr')}")
+        for b in pairs.get("buckets", []):
+            lines.append(
+                f"  size {b['bucket']:>3}: threshold {b['threshold']:.4f}  "
+                f"recall {b['positive_recall']:.1%}  same-coser FPR {b['same_coser_fpr']:.2%}  "
+                f"cross-coser FPR {b['cross_coser_fpr']:.2%}  "
+                f"(pos {b['positives']}, same-neg {b['same_negatives']}, "
+                f"cross-neg {b['cross_negatives']})")
+        verdicts = (pairs.get("summary") or {}).get("verdicts", {})
+        if verdicts:
+            lines.append("  verdicts: " + "  ".join(
+                f"{v} {verdicts[v]['rows']} rows/{verdicts[v]['images']} images"
+                for v in VERDICTS))
     return "\n".join(lines)

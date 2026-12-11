@@ -309,7 +309,9 @@ def test_two_garbled_twins_decode_to_one_name(tmp_path):
     assert sim.final_of(kept)[1] == "CoserA/A/Clean/1.jpg"
 
 
-def test_real_capture_times_beat_series_blocks(tmp_path):
+def test_real_capture_times_do_not_reorder_separate_series(tmp_path):
+    # O1: capture times sort only *inside* a series; single-file blocks keep the
+    # browse order, so the two user files are not swapped by their timestamps
     rows = {UF + "/late.jpg": {"hash": "l", "taken": "2024-03-03 10:00:00"},
             UF + "/mid.jpg": {"hash": "m", "taken": "2024-03-02 10:00:00"},
             UF + "/early.jpg": {"hash": "e", "taken": "2024-03-01 10:00:00"},
@@ -320,9 +322,11 @@ def test_real_capture_times_beat_series_blocks(tmp_path):
     sim = simulate(plan, setup[1])
     assert not sim.refused
     order = [sim.final_of(r)[1] for r in
-             (UF + "/early.jpg", UF + "/mid.jpg", UF + "/late.jpg", DL + "/b.jpg")]
-    assert order == sorted(order)
-    assert order[0].endswith("001_early.jpg") and order[-1].endswith("004_b.jpg")
+             (DL + "/b.jpg", UF + "/early.jpg", UF + "/late.jpg", UF + "/mid.jpg")]
+    assert order[0].endswith("001_b.jpg")           # blocks keep their browse order
+    assert order[1].endswith("002_early.jpg")
+    assert order[2].endswith("003_late.jpg")        # browse order, not capture time
+    assert order[3].endswith("004_mid.jpg")
 
 
 def test_review_gate_keeps_the_current_order_even_with_capture_times(tmp_path):

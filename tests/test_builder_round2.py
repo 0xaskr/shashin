@@ -164,35 +164,71 @@ def _video_rows():
     return rows, clusters
 
 
-def test_video_name_collisions_are_classified_and_different_ones_renamed(tmp_path):
+def test_video_name_collisions_outside_dups_are_renamed_never_twinned(tmp_path):
     rows, clusters = _video_rows()
     setup = _setup(tmp_path, rows, clusters=clusters)
     plan = _build(setup, order_fn=order_fn("ok"))
-    twins = plan.meta["video_name_twins"]
-    causes = sorted(row["cause"] for row in twins)
-    assert causes == ["same-duration", "same-size"]
-    twins = {row["source"]: row for row in twins}
-    assert twins[DL + "/va.mp4"]["occupant"] == UF + "/va.mp4"
-    assert twins[DL + "/vb.mp4"]["occupant"] == UF + "/vb.mp4"
+    # V2: same size / same duration is not enough; only dups.csv membership twins
+    assert plan.meta["video_name_twins"] == []
     sim = simulate(plan, setup[1])
     assert not sim.refused
-    # the twins stay in their download folder
-    assert sim.final_of(DL + "/va.mp4") == ("lib", DL + "/va.mp4")
-    assert sim.final_of(DL + "/vb.mp4") == ("lib", DL + "/vb.mp4")
-    # the different video is renamed with an ASCII source-folder prefix
-    place = sim.final_of(DL + "/vc.mp4")
-    assert place[0] == "lib"
-    assert place[1] != UF + "/vc.mp4"
-    assert os.path.basename(place[1]).endswith("_vc.mp4")
-    assert set(os.path.basename(place[1]).replace("_vc.mp4", "")) <= set(
-        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 -_.")
+    for name in ("va.mp4", "vb.mp4", "vc.mp4"):
+        place = sim.final_of(DL + "/" + name)
+        assert place[0] == "lib"
+        assert place[1] != UF + "/" + name
+        assert os.path.basename(place[1]).endswith("_" + name)
     assert "video-name-collision" in [r.category for r in plan.review]
+
+
+def test_video_twin_is_decided_by_dups_csv_membership_only(tmp_path):
+    from test_builder_lib import decide
+    from shashin import paths as P
+    from shashin.plan.builder import _Builder
+    rows = {UF + "/va.mp4": {"kind": "video", "size": 100, "duration": 10.0},
+            DL + "/va.mp4": {"kind": "video", "size": 100, "duration": 10.0},
+            DL + "/va_copy.mp4": {"kind": "video", "size": 100, "duration": 10.0}}
+    cfg = make_cfg(tmp_path)
+    cat = make_cat(cfg, rows)
+    tiers = make_tiers(cfg, cat)
+    pg = make_groups({})
+    b = _Builder(cfg, cat, tiers, decide(cat, tiers, pg, {}), pg,
+                 order_fn=order_fn("ok"))
+    b._prepare()
+    b.planned_videos["lib:" + P.key(UF + "/va.mp4")] = DL + "/va_copy.mp4"
+    # no dups.csv membership: the same size/duration pair is *not* a twin
+    dst = b._video_dst(DL + "/va.mp4", UF, "set-merge")
+    assert dst != "" and os.path.basename(dst).endswith("_va.mp4")
+    assert b.video_twins == []
+    # membership in the union-find groups makes it a twin
+    b2 = _Builder(cfg, cat, tiers, decide(cat, tiers, pg, {}), pg,
+                  order_fn=order_fn("ok"))
+    b2._prepare()
+    b2.planned_videos["lib:" + P.key(UF + "/va.mp4")] = DL + "/va_copy.mp4"
+    b2.video_groups = {DL + "/va.mp4": "root",
+                       DL + "/va_copy.mp4": "root"}
+    assert b2._video_dst(DL + "/va.mp4", UF, "set-merge") == ""
+    assert [t["cause"] for t in b2.video_twins] == ["dups-csv"]
+
+
+def test_a_parent_rmdir_waits_for_a_dir_op_child(tmp_path):
+    # a child that is renamed/moved in a later batch still exists at cleanup time
+    ops = empty_folder_rmdirs(empty_folders=["A/B", "A"], emptying_units=["A/B"],
+                              dir_op_sources=["A/B"])
+    assert ops == []
+    ops = empty_folder_rmdirs(empty_folders=["A/B", "A"], emptying_units=["A/B"],
+                              created=["A/B"])
+    assert ops == []
 
 
 def test_video_name_twins_are_written_to_a_csv(tmp_path):
     rows, clusters = _video_rows()
     setup = _setup(tmp_path, rows, clusters=clusters)
     plan = _build(setup, order_fn=order_fn("ok"))
+    plan.meta["video_name_twins"] = [{
+        "source": DL + "/va.mp4", "target_folder": UF,
+        "occupant": UF + "/va.mp4", "cause": "dups-csv",
+        "source_size": 100, "occupant_size": 100,
+        "source_duration": 10.0, "occupant_duration": 10.0}]
     sim = simulate(plan, setup[1])
     report = review(review_ctx(setup[0], plan, setup[1], setup[3], setup[2]))
     from shashin.plan.report import write_report_data
@@ -206,4 +242,6 @@ def test_video_name_twins_are_written_to_a_csv(tmp_path):
     assert twins_path and os.path.isfile(twins_path[0])
     with open(twins_path[0], encoding="utf-8") as fh:
         header = fh.readline().strip()
+        row = fh.readline().strip()
     assert header.startswith("source,target_folder,occupant,cause,")
+    assert "dups-csv" in row

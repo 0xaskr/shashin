@@ -119,13 +119,47 @@ def coser_of_folder(tiers, folder: str) -> str:
 class Affinity:
     """Calibrated folder/image affinity used to gate moves into user folders.
 
-    Built from ``folder_affinity.csv``, ``image_match.csv`` and
-    ``calibration.json`` written by ``shashin.cluster``. Absent data means no gate.
+    Built from ``folder_affinity.csv``, ``image_match.csv``, ``pair_affinity.csv``
+    and ``calibration.json`` written by ``shashin.cluster``. Absent data means no gate.
     """
 
     tau: float = 1.0
     folders: dict[str, dict] = field(default_factory=dict)   # key(folder) -> row
     images: dict[str, dict] = field(default_factory=dict)    # rel -> row
+    #: (key(source folder part), cluster id as str, key(U target)) -> row
+    pairs: dict[tuple[str, str, str], dict] = field(default_factory=dict)
+
+    PAIR_FOLDER = ("folder", "part", "folder_part", "source_folder", "download_folder",
+                   "dc_folder", "source")
+    PAIR_CLUSTER = ("cluster", "cluster_id", "clusterid", "set", "set_id")
+    PAIR_TARGET = ("target", "u_target", "target_folder", "u_folder", "user_folder")
+    PAIR_METRICS = frozenset({"score", "threshold", "verdict", "second_target",
+                              "margin", "second", "top2"})
+
+    @classmethod
+    def _pair_key(cls, row: dict, columns: list[str]):
+        def pick(names):
+            for n in names:
+                for col in columns:
+                    if col.strip().lower() == n and str(row.get(col) or "").strip():
+                        return str(row[col]).strip()
+            return ""
+        folder = pick(cls.PAIR_FOLDER)
+        cluster = pick(cls.PAIR_CLUSTER)
+        target = pick(cls.PAIR_TARGET)
+        if folder and cluster and target:
+            return (P.key(P.rel(folder)), cluster, P.key(P.rel(target)))
+        if len(columns) == 3:
+            return (P.key(P.rel(str(row.get(columns[0]) or ""))),
+                    str(row.get(columns[1]) or "").strip(),
+                    P.key(P.rel(str(row.get(columns[2]) or ""))))
+        # last resort: the three columns that are neither metrics nor empty
+        rest = [c for c in columns if c.strip().lower() not in cls.PAIR_METRICS]
+        if len(rest) >= 3:
+            return (P.key(P.rel(str(row.get(rest[0]) or ""))),
+                    str(row.get(rest[1]) or "").strip(),
+                    P.key(P.rel(str(row.get(rest[2]) or ""))))
+        return None
 
     @classmethod
     def load(cls, folder: str) -> "Affinity":
@@ -152,6 +186,15 @@ class Affinity:
                     rel = P.rel(str(row.get("rel") or ""))
                     if rel:
                         aff.images[rel] = row
+        ppath = os.path.join(folder, "pair_affinity.csv")
+        if os.path.isfile(ppath):
+            with open(ppath, newline="", encoding="utf-8-sig") as fh:
+                reader = csv.DictReader(fh)
+                columns = list(reader.fieldnames or [])
+                for row in reader:
+                    key = cls._pair_key(row, columns)
+                    if key and key[0] and key[2]:
+                        aff.pairs[key] = row
         return aff
 
 
@@ -174,6 +217,28 @@ def _truthy(value) -> bool:
 
 
 @dataclass
+class Resolve:
+    """Owner-approved resolutions of residual clustering errors (``resolve.csv``).
+
+    One row per (D/C source folder part, cluster); it takes precedence over
+    ``pair_affinity`` and the image/folder affinity gate for the parts it covers.
+    """
+
+    rows: dict[tuple[str, str], dict] = field(default_factory=dict)
+
+    @classmethod
+    def load(cls, path: str) -> "Resolve":
+        out = cls()
+        with open(os.path.expanduser(path), newline="", encoding="utf-8-sig") as fh:
+            for row in csv.DictReader(fh):
+                folder = P.rel(str(row.get("source_folder") or ""))
+                cluster = str(row.get("cluster") or "").strip()
+                if folder and cluster:
+                    out.rows[(P.key(folder), cluster)] = row
+        return out
+
+
+@dataclass
 class SetDecision:
     cluster: int
     target: str                       # final folder (relative)
@@ -188,10 +253,17 @@ class SetDecision:
     evidence: dict[str, str] = field(default_factory=dict)     # source folder -> verified | embedding
     label: str = ""
     why: str = ""
+    #: pair affinity said "strong": move, but the owner should confirm
+    force_confirm: bool = False
+    #: resolve.csv decides the severity for a covered part ("auto"/"confirm")
+    severity_override: str = ""
 
     @property
     def severity(self) -> str:
-        if self.target_mode == "new" or any(v == "embedding" for v in self.evidence.values()):
+        if self.severity_override:
+            return self.severity_override
+        if (self.target_mode == "new" or self.force_confirm
+                or any(v == "embedding" for v in self.evidence.values())):
             return "confirm"
         return "auto"
 
@@ -224,6 +296,8 @@ class Decisions:
     split_clusters: int = 0
     #: affinity gate statistics (files left in place, sets affected, tau)
     affinity_stats: dict = field(default_factory=dict)
+    #: resolve.csv statistics (verdict counts per part)
+    resolve_stats: dict = field(default_factory=dict)
 
     def by_target(self) -> dict[str, list[SetDecision]]:
         d: dict[str, list[SetDecision]] = defaultdict(list)
@@ -312,7 +386,7 @@ class Decider:
                  coser_of: Callable[[str], str] | None = None,
                  claim_share: float = CLAIM_SHARE, owner_share: float = OWNER_SHARE,
                  min_claim: int = MIN_CLAIM, skip_targets: Iterable[str] = (),
-                 affinity: "Affinity | None" = None):
+                 affinity: "Affinity | None" = None, resolve: "Resolve | None" = None):
         self.cat, self.tiers, self.groups, self.clustering = cat, tiers, groups, clustering
         self.label_fn = label_fn or (lambda rels: None)
         self.coser_of = coser_of or default_coser_of(tiers)
@@ -321,6 +395,8 @@ class Decider:
         # are quarantined, so no set may choose one as its target
         self.skip_targets = {P.key(f) for f in (skip_targets or ())}
         self.affinity = affinity
+        self.resolve = resolve
+        self.resolve_stats: dict = {}
         self.review: list[dict] = []
         self.new_folders: list[str] = []
         self.cleanup: list[str] = []
@@ -330,17 +406,27 @@ class Decider:
         self._existing_keys: set[str] = set()
 
     # photographs held by a folder (distinct ids)
+    def _is_advert(self, rel: str) -> bool:
+        """Advert/QR images are quarantined by the audit, never a set member."""
+        try:
+            patterns = self.tiers.cfg.ad_rx
+        except Exception:  # noqa: BLE001 - a hand-made Tiers in a test
+            return False
+        return any(rx.search(P.name(rel)) for rx in patterns)
+
     def _folder_photos(self) -> dict[str, set[str]]:
         fp: dict[str, set[str]] = defaultdict(set)
         for f in self.cat:
-            if f.kind == "image" and self.tiers.of(f.folder) != X:
+            if f.kind == "image" and self.tiers.of(f.folder) != X \
+                    and not self._is_advert(f.rel):
                 fp[f.folder].add(photo_id(self.groups, f.rel))
         return fp
 
     def _copies(self) -> dict[str, list[str]]:
         cp: dict[str, list[str]] = defaultdict(list)
         for f in self.cat:
-            if f.kind == "image" and self.tiers.of(f.folder) != X:
+            if f.kind == "image" and self.tiers.of(f.folder) != X \
+                    and not self._is_advert(f.rel):
                 cp[photo_id(self.groups, f.rel)].append(f.rel)
         return cp
 
@@ -400,7 +486,9 @@ class Decider:
         clusters = cl.clusters if cl is not None else []
         claimed: dict[str, str] = {}          # photograph id -> target (first set wins)
         for c in sorted(clusters, key=lambda c: (-c.size, c.id)):
-            members = [r for r in c.members if r in cat and self.tiers.of(P.parent(r)) != X]
+            members = [r for r in c.members if r in cat
+                       and self.tiers.of(P.parent(r)) != X
+                       and not self._is_advert(r)]
             if not members:
                 continue
             # item 9: a cluster must never merge two cosers. Split by coser first;
@@ -435,6 +523,7 @@ class Decider:
                     claimed[p] = target
                 sets.append(d)
         loose = self._loose(copies, claimed)
+        self._apply_resolve(sets, copies, folder_photos)
         self._report_untouched(sets, loose)
         self._folder_splits(sets, loose)
         self._apply_affinity(sets)
@@ -447,7 +536,8 @@ class Decider:
         return Decisions(sets, fates, self.review, loose, relocate,
                          cleanup=self.cleanup, new_folders=self.new_folders,
                          split_clusters=self.split_clusters,
-                         affinity_stats=self.affinity_stats)
+                         affinity_stats=self.affinity_stats,
+                         resolve_stats=self.resolve_stats)
 
     def coser_of_folder(self, folder: str) -> str:
         """The coser of a folder under the shared rule (user/D/C token match)."""
@@ -678,7 +768,8 @@ class Decider:
                 continue
             rels = [r for r in members
                     if r in cat and cat[r].kind == "image"
-                    and self.tiers.of(P.parent(r)) != X]
+                    and self.tiers.of(P.parent(r)) != X
+                    and not self._is_advert(r)]
             if len(rels) < 2:
                 continue
             rels = sorted(rels)
@@ -859,17 +950,33 @@ class Decider:
             return True
         return False
 
-    def _apply_affinity(self, sets: list[SetDecision]) -> None:
-        """Item 10: only move a D/C image into a user target the affinity supports.
+    def _pair_row(self, d: SetDecision, folder: str,
+                  target_key: str) -> dict | None:
+        """The ``pair_affinity`` row for (source folder part, cluster, U target)."""
+        if self.affinity is None or not self.affinity.pairs:
+            return None
+        fkey = P.key(folder)
+        for ckey in (str(d.cluster), str(P.key(str(d.cluster)))):
+            row = self.affinity.pairs.get((fkey, ckey, target_key))
+            if row is not None:
+                return row
+        return None
 
-        A failing move stays where it is and is reported as ``weak-folder-match``.
-        Sets with a download target or a new folder are not gated.
+    def _apply_affinity(self, sets: list[SetDecision]) -> None:
+        """Item 10/11: gate D/C moves into user targets.
+
+        Precedence per source file: a ``pair_affinity`` row (identity | strong |
+        weak) governs; without a row the folder/image affinity gate applies
+        (single-set folder gate, per-image gate for collection/multi-set sources).
+        A weak source part stays where it is and is reported.
         """
         self.affinity_stats = {"enabled": self.affinity is not None}
         if self.affinity is None:
             return
         multi = {P.key(x) for x in getattr(self.tiers.ctx, "multi_set", set())}
         agg: dict[tuple, dict] = {}
+        pair_agg: dict[tuple, dict] = {}
+        pair_counts: Counter = Counter()
         left = 0
         affected: set[int] = set()
         for d in sets:
@@ -885,10 +992,38 @@ class Decider:
                 tier = self.tiers.of(folder)
                 if tier not in (D, C):
                     continue
-                collection = tier == C or P.key(folder) in multi
-                if self._affinity_allows(rel, folder, tkey, d, collection,
-                                         float(self.affinity.tau)):
-                    continue
+                if self._resolve_row(d, folder) is not None:
+                    continue                    # resolve.csv takes precedence
+                prow = self._pair_row(d, folder, tkey)
+                if prow is not None:
+                    verdict = str(prow.get("verdict") or "").strip().lower()
+                    pair_counts[verdict] += 1
+                    if verdict == "identity":
+                        continue
+                    if verdict == "strong":
+                        d.force_confirm = True
+                        continue
+                    # weak (or an unknown verdict): the part stays where it is
+                    key = (P.key(folder), str(d.cluster), tkey,
+                           P.key(str(prow.get("second_target") or "")))
+                    if key not in pair_agg:
+                        pair_agg[key] = {"folder": folder, "target": d.target,
+                                         "cluster": d.cluster, "count": 0,
+                                         "example": rel, "row": prow}
+                    pair_agg[key]["count"] += 1
+                else:
+                    collection = tier == C or P.key(folder) in multi
+                    if self._affinity_allows(rel, folder, tkey, d, collection,
+                                             float(self.affinity.tau)):
+                        continue
+                    key = (P.key(folder), tkey, collection)
+                    if key not in agg:
+                        row = (self.affinity.images.get(rel) if collection
+                               else self.affinity.folders.get(P.key(folder))) or {}
+                        agg[key] = {"folder": folder, "target": d.target, "count": 0,
+                                    "example": rel, "row": row,
+                                    "collection": collection}
+                    agg[key]["count"] += 1
                 mapping = getattr(d, name)
                 if name == "replace":
                     replaced = mapping.pop(rel, None)
@@ -899,13 +1034,28 @@ class Decider:
                 self._recompute_sources(d)
                 left += 1
                 affected.add(id(d))
-                key = (P.key(folder), tkey, collection)
-                if key not in agg:
-                    row = (self.affinity.images.get(rel) if collection
-                           else self.affinity.folders.get(P.key(folder))) or {}
-                    agg[key] = {"folder": folder, "target": d.target, "count": 0,
-                                "example": rel, "row": row, "collection": collection}
-                agg[key]["count"] += 1
+        for key in sorted(pair_agg, key=lambda k: (k[0], k[1], k[2], k[3])):
+            info = pair_agg[key]
+            row = info["row"]
+            score = _float(row, "score")
+            threshold = _float(row, "threshold")
+            second = str(row.get("second_target") or "")
+            self.review.append({
+                "category": "weak-set-match", "where": info["folder"],
+                "detail": (f"{info['count']} file(s) of cluster {info['cluster']} would "
+                           f"move to {info['target']!r} but pair affinity is weak "
+                           f"(score {score:.4f} < threshold {threshold:.4f}, second "
+                           f"{second!r})"),
+                "advice": "the set may share only a colour/costume style with this folder; "
+                          "check by eye before moving anything",
+                "data": {"target": info["target"], "cluster": info["cluster"],
+                         "count": info["count"], "example": info["example"],
+                         "score": score, "threshold": threshold,
+                         "verdict": str(row.get("verdict") or ""),
+                         "second_target": second,
+                         "second_score": _float(row, "second_score"),
+                         "margin": _float(row, "margin"),
+                         "n": _int(row, "n")}})
         for key in sorted(agg, key=lambda k: (k[0], k[1], k[2])):
             info = agg[key]
             row = info["row"]
@@ -932,7 +1082,146 @@ class Decider:
                          "best_cos": row.get("best_cos", "")}})
         self.affinity_stats = {"enabled": True, "tau": float(self.affinity.tau),
                                "files_left": left, "sets_affected": len(affected),
-                               "folders_flagged": len(agg)}
+                               "folders_flagged": len(agg),
+                               "pair_rows": len(self.affinity.pairs),
+                               "pair": dict(pair_counts),
+                               "weak_set_match": len(pair_agg),
+                               "pair_sets_weak": len({k[1] for k in pair_agg})}
+
+    # --------------------------------------------------------------- resolve.csv
+    def _resolve_row(self, d: SetDecision, folder: str) -> dict | None:
+        if self.resolve is None:
+            return None
+        return self.resolve.rows.get((P.key(folder), str(d.cluster)))
+
+    def _part_photos(self, d: SetDecision, folder: str, copies) -> set[str]:
+        fkey = P.key(folder)
+        return {p for p in d.photographs
+                if any(P.key(P.parent(r)) == fkey for r in copies.get(p, []))}
+
+    def _strip_part(self, d: SetDecision, folder: str) -> None:
+        fkey = P.key(folder)
+        for name in ("bring", "bring_media"):
+            mapping = getattr(d, name)
+            for r in [r for r in mapping if P.key(P.parent(P.rel(r))) == fkey]:
+                mapping.pop(r, None)
+        for better in [k for k in d.replace if P.key(P.parent(P.rel(k))) == fkey]:
+            replaced = d.replace.pop(better, None)
+            if replaced:
+                d.redundant.pop(P.rel(replaced), None)
+        for better, replaced in list(d.replace.items()):
+            if P.key(P.parent(P.rel(replaced))) == fkey:
+                d.replace.pop(better, None)
+                d.redundant.pop(P.rel(replaced), None)
+        for r in [r for r in d.redundant if P.key(P.parent(P.rel(r))) == fkey]:
+            d.redundant.pop(r, None)
+        for r in [r for r in d.untouched if P.key(P.parent(P.rel(r))) == fkey]:
+            d.untouched.pop(r, None)
+        self._recompute_sources(d)
+
+    def _split_part(self, d: SetDecision, part_photos: set[str], target: str, copies,
+                    folder_photos, mode: str = "user", label: str = "") -> SetDecision:
+        rels = {P.rel(r) for p in part_photos for r in copies.get(p, [p])}
+        rels |= {P.rel(r) for r in d.bring
+                 if photo_id(self.groups, P.rel(r)) in part_photos}
+        d.photographs = [p for p in d.photographs if p not in part_photos]
+        for name in ("bring", "bring_media"):
+            mapping = getattr(d, name)
+            for r in [r for r in mapping
+                      if P.rel(r) in rels
+                      or photo_id(self.groups, P.rel(r)) in part_photos]:
+                mapping.pop(r, None)
+        for better in [k for k in d.replace
+                       if P.rel(k) in rels
+                       or photo_id(self.groups, P.rel(k)) in part_photos]:
+            replaced = d.replace.pop(better, None)
+            if replaced:
+                d.redundant.pop(P.rel(replaced), None)
+        for r in [r for r in d.redundant
+                  if P.rel(r) in rels or photo_id(self.groups, P.rel(r)) in part_photos]:
+            d.redundant.pop(r, None)
+        for r in [r for r in d.untouched if P.rel(r) in rels]:
+            d.untouched.pop(r, None)
+        self._recompute_sources(d)
+        nd = SetDecision(cluster=d.cluster, target=target, target_mode=mode,
+                         photographs=sorted(part_photos), label=label,
+                         why=d.why)
+        self._fill(nd, set(part_photos), copies)
+        all_rels = sorted({r for p in part_photos for r in copies.get(p, [p])})
+        holders = Counter(P.parent(r) for r in all_rels)
+        nd.evidence = self._evidence(nd, set(part_photos), copies, folder_photos, holders)
+        return nd
+
+    def _apply_resolve(self, sets: list[SetDecision], copies, folder_photos) -> None:
+        """Owner-approved residual-clustering resolutions (``--resolve``).
+
+        Takes precedence over pair_affinity and the image/folder gate for the parts it
+        covers: identity/auto move (auto), confirm moves (confirm), stay keeps the
+        part where it is with a ``weak-set-match`` item, new builds a new folder.
+        """
+        if self.resolve is None:
+            self.resolve_stats = {"enabled": False}
+            return
+        counts: Counter = Counter()
+        out: list[SetDecision] = []
+        for d in sets:
+            if d.target_mode == "stay":
+                out.append(d)
+                continue
+            for folder in sorted(list(d.sources)):
+                if self.tiers.of(folder) not in (D, C):
+                    continue
+                row = self._resolve_row(d, folder)
+                if row is None:
+                    continue
+                if folder not in d.sources:       # an earlier part split removed it
+                    continue
+                verdict = str(row.get("verdict") or "").strip().lower()
+                counts[verdict] += 1
+                final = P.rel(str(row.get("final_target") or ""))
+                evidence = str(row.get("evidence") or "")
+                if verdict == "stay":
+                    self._strip_part(d, folder)
+                    self.review.append({
+                        "category": "weak-set-match", "where": folder,
+                        "detail": (f"resolve: the part of cluster {d.cluster} stays where it "
+                                   f"is ({evidence or 'no evidence text'})"),
+                        "advice": "residual clustering error: the owner evidence says this "
+                                  "part does not belong to the target",
+                        "data": {"cluster": d.cluster, "target": d.target,
+                                 "final_target": final, "evidence": evidence,
+                                 "verdict": verdict, "prob": row.get("prob"),
+                                 "second_target": row.get("second_target"),
+                                 "second_prob": row.get("second_prob")}})
+                    continue
+                part_photos = self._part_photos(d, folder, copies)
+                if not part_photos:
+                    continue
+                if verdict == "new":
+                    part_rels = sorted({r for p in part_photos
+                                        for r in copies.get(p, [p])})
+                    label = (self.label_fn(part_rels) or "").strip()
+                    target = self._new_target(
+                        label, part_rels, Counter(P.parent(r) for r in part_rels))
+                    if not target:
+                        self._strip_part(d, folder)
+                        continue
+                    nd = self._split_part(d, part_photos, target, copies, folder_photos,
+                                          mode="new", label=label)
+                    nd.severity_override = "confirm"
+                    out.append(nd)
+                elif verdict in ("identity", "auto", "confirm") and final:
+                    if P.key(final) == P.key(d.target):
+                        d.severity_override = "confirm" if verdict == "confirm" else "auto"
+                        continue
+                    nd = self._split_part(d, part_photos, final, copies, folder_photos)
+                    nd.severity_override = "confirm" if verdict == "confirm" else "auto"
+                    out.append(nd)
+                else:
+                    self._strip_part(d, folder)
+            out.append(d)
+        sets[:] = out
+        self.resolve_stats = {"enabled": True, "parts": dict(counts)}
 
     def _follow_media(self, sets: list[SetDecision]) -> None:
         """B1: a source folder that feeds one target almost entirely follows it."""
@@ -967,6 +1256,8 @@ class Decider:
             d = max(cands, key=lambda s: (len(s.photographs), s.target))
             followed.add(P.key(folder))
             for f in files:
+                if self._is_advert(f.rel):
+                    continue                    # the audit quarantines adverts (batch 1)
                 if f.kind == "video" and f.rel not in leaving and f.rel not in d.bring_media:
                     d.bring_media[f.rel] = "folder follows its set (video keeps its name)"
                 elif f.kind == "image" and f.rel not in leaving \

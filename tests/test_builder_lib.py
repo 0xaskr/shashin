@@ -24,9 +24,10 @@ TOP = "CoserA - Stray Set [12P-40MB]"   # top-level download naming a coser
 EX = "CoserA/AI art"                    # configured as excluded
 
 
-def make_cfg(tmp_path, exclude=()):
+def make_cfg(tmp_path, exclude=(), ad_patterns=()):
     return Config(library=str(tmp_path / "lib"), quarantine=str(tmp_path / "quar"),
-                  workdir=str(tmp_path / "work"), exclude=list(exclude))
+                  workdir=str(tmp_path / "work"), exclude=list(exclude),
+                  ad_patterns=list(ad_patterns))
 
 
 def make_cat(cfg, rows):

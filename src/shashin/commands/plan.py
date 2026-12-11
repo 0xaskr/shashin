@@ -40,6 +40,8 @@ def add_parser(sub) -> None:
     p.add_argument("--affinity", metavar="DIR",
                    help="folder/image affinity data (calibration.json + folder_affinity.csv "
                         "+ image_match.csv, written by `shashin cluster`)")
+    p.add_argument("--resolve", metavar="FILE",
+                   help="owner-approved resolve.csv for residual clustering errors")
     p.set_defaults(func=run)
 
 
@@ -196,11 +198,17 @@ def _print_summary(plan, report, out_dir: str) -> None:
     meta = plan.meta or {}
     if meta.get("clusters_split_by_coser"):
         print(f"clusters split by coser: {meta['clusters_split_by_coser']}")
+    res = meta.get("resolve") or {}
+    if res.get("enabled"):
+        print(f"resolve parts: {res.get('parts')}")
     aff = meta.get("affinity_gate") or {}
     if aff.get("enabled"):
         print(f"affinity gate: {aff.get('files_left', 0)} files left, "
               f"{aff.get('folders_flagged', 0)} folders flagged "
               f"(tau {aff.get('tau')})")
+        if aff.get("pair"):
+            print(f"  pair affinity: {aff['pair']} "
+                  f"({aff.get('weak_set_match', 0)} weak parts)")
     twins = [r for r in (meta.get("video_name_twins") or ())
              if isinstance(r, dict)]
     if twins:
@@ -261,17 +269,28 @@ def run(cfg, args) -> int:
         aff_dir = os.path.expanduser(args.affinity)
         affinity = Affinity.load(aff_dir)
         print(f"affinity: {aff_dir} (tau {affinity.tau}, {len(affinity.folders)} "
-              f"folders, {len(affinity.images)} images)")
+              f"folders, {len(affinity.images)} images, {len(affinity.pairs)} pairs)")
+    resolve = None
+    if getattr(args, "resolve", None):
+        from ..decide import Resolve
+        resolve = Resolve.load(os.path.expanduser(args.resolve))
+        print(f"resolve: {len(resolve.rows)} (folder, cluster) parts")
     decider = Decider(cat, tiers, groups, clustering, label_fn=_label_fn(),
-                      skip_targets=set(dup_folders), affinity=affinity)
+                      skip_targets=set(dup_folders), affinity=affinity,
+                      resolve=resolve)
     decisions = decider.decide()
     if decisions.split_clusters:
         print(f"clusters split by coser: {decisions.split_clusters}")
+    if decisions.resolve_stats.get("enabled"):
+        print(f"resolve parts: {decisions.resolve_stats.get('parts')}")
     if decisions.affinity_stats.get("enabled"):
         stats = decisions.affinity_stats
         print(f"affinity gate: {stats.get('files_left', 0)} files left in place, "
               f"{stats.get('sets_affected', 0)} sets, "
               f"{stats.get('folders_flagged', 0)} folders flagged")
+        if stats.get("pair"):
+            print(f"  pair affinity: {stats['pair']} "
+                  f"({stats.get('weak_set_match', 0)} weak parts)")
 
     plan = build(cfg, cat, tiers, decisions, groups, clustering=clustering,
                  video_dups=data.get("video_dups") or (),
