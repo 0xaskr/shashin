@@ -309,6 +309,24 @@ def test_two_garbled_twins_decode_to_one_name(tmp_path):
     assert sim.final_of(kept)[1] == "CoserA/A/Clean/1.jpg"
 
 
+def test_a_renamed_empty_shell_is_not_rmdir_ed_under_its_new_name(tmp_path):
+    rows = {UF + "/1.jpg": {"hash": "u1"}, UF + "/2.jpg": {"hash": "u2"},
+            UF + "/3.jpg": {"hash": "u3"},
+            "CoserA/Garbled/1.jpg": {"hash": "g1"}}
+    clusters = {0: [UF + "/1.jpg", UF + "/2.jpg", UF + "/3.jpg",
+                    "CoserA/Garbled/1.jpg"]}
+    setup = _decide_setup(tmp_path, rows, clusters=clusters)
+    names = [{"path": "CoserA/Garbled", "kind": "dir", "component": "Garbled",
+              "decoded": "Fine", "method": "cp437", "confidence": "high",
+              "sibling_conflict": ""}]
+    plan = _build(setup, names=names)
+    sim = simulate(plan, setup[1])
+    assert not sim.refused
+    rmdirs = [op.src for a in plan.actions for op in a.ops if op.op == "rmdir"]
+    assert "CoserA/Fine" not in rmdirs           # never the post-rename path
+    assert all("CoserA/Garbled" in r for r in rmdirs)
+
+
 def test_real_capture_times_do_not_reorder_separate_series(tmp_path):
     # O1: capture times sort only *inside* a series; single-file blocks keep the
     # browse order, so the two user files are not swapped by their timestamps

@@ -2,7 +2,7 @@
 O1 (series blocks + time), O2 (running prefix / year)."""
 import os
 
-from test_builder_lib import (DL, UF, decide, make_cat, make_cfg, make_clusters,
+from test_builder_lib import (CO, DL, UF, decide, make_cat, make_cfg, make_clusters,
                               make_groups, make_tiers, order_fn, review_ctx)
 
 from shashin.plan import model as M
@@ -51,6 +51,24 @@ def test_v1_a_better_reencode_still_replaces_the_user_copy(tmp_path):
     assert not sim.refused
     assert sim.final_of(DL + "/v.mp4") == ("lib", UF + "/v.mp4")
     assert sim.final_of(UF + "/v.mp4")[0] == "quar"
+
+
+def test_v1_a_metadata_only_pair_never_swaps_the_user_copy(tmp_path):
+    # the D copy is dedup's keeper on a *reencode* pair with a collection copy, but
+    # its pair with the user copy is metadata-only -> the user copy still wins
+    rows = {UF + "/v.mp4": _video("u", 100, 10.0),
+            DL + "/v.mp4": _video("d", 500, 10.0),
+            CO + "/c.mp4": _video("c", 900, 10.0)}
+    cfg, cat, tiers, pg, plan = _build(
+        tmp_path, rows,
+        vdups=[{"a": DL + "/v.mp4", "b": UF + "/v.mp4", "kind": "metadata-only",
+                "keeper": DL + "/v.mp4"},
+               {"a": DL + "/v.mp4", "b": CO + "/c.mp4",
+                "kind": "reencode", "keeper": DL + "/v.mp4"}])
+    sim = simulate(plan, cat)
+    assert not sim.refused
+    assert sim.final_of(UF + "/v.mp4") == ("lib", UF + "/v.mp4")
+    assert sim.final_of(DL + "/v.mp4")[0] == "quar"
 
 
 def test_v3_a_hub_swap_video_is_planned_once(tmp_path):

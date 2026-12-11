@@ -89,14 +89,16 @@ RMDIR_ENABLED = (os.environ.get("SHASHIN_PLAN_RMDIR", "").strip().lower()
 
 def empty_folder_rmdirs(empty_folders: Iterable[str], emptying_units: Iterable[str],
                         created: Iterable[str] = (), dir_op_sources: Iterable[str] = (),
-                        is_excluded: Callable[[str], bool] | None = None) -> list[Op]:
+                        is_excluded: Callable[[str], bool] | None = None,
+                        dir_op_dests: Iterable[str] = ()) -> list[Op]:
     """``rmdir`` ops for the shells an absorb/relocate unit leaves behind.
 
     ``empty_folders`` are the folders that hold no file at all in the simulated
     final tree (parents that became empty are included by the caller). A folder is
     removed only when it is inside an emptying unit or is an ancestor of one, it is
-    not a folder the plan created, it is not the source of a directory op, and it
-    is not excluded. Deepest first, so ``os.rmdir`` succeeds bottom-up.
+    not a folder the plan created, it is not the source (or destination) of a
+    directory op, and it is not excluded. Deepest first, so ``os.rmdir`` succeeds
+    bottom-up.
     """
     def excluded(rel: str) -> bool:
         try:
@@ -107,13 +109,17 @@ def empty_folder_rmdirs(empty_folders: Iterable[str], emptying_units: Iterable[s
     units = [P.rel(u) for u in emptying_units if u]
     created_keys = {P.key(c) for c in created if c}
     dir_keys = {P.key(d) for d in dir_op_sources if d}
-    bad_dirs = {P.rel(c) for c in created if c} | {P.rel(d) for d in dir_op_sources if d}
+    dest_keys = {P.key(d) for d in dir_op_dests if d}
+    bad_dirs = ({P.rel(c) for c in created if c}
+                | {P.rel(d) for d in dir_op_sources if d}
+                | {P.rel(d) for d in dir_op_dests if d})
     out: list[Op] = []
     dropped: set[str] = set()
     cands = []
     for folder in sorted({P.rel(f) for f in empty_folders if f},
                          key=lambda f: (-len(P.parts(f)), f)):
-        if not folder or P.key(folder) in created_keys or P.key(folder) in dir_keys:
+        if not folder or P.key(folder) in created_keys or P.key(folder) in dir_keys \
+                or P.key(folder) in dest_keys:
             continue
         if excluded(folder):
             continue
@@ -121,6 +127,23 @@ def empty_folder_rmdirs(empty_folders: Iterable[str], emptying_units: Iterable[s
                    for u in units):
             continue
         cands.append(folder)
+    # an empty sub-folder of a candidate is removable too, even when no unit names it
+    # (e.g. a "4.VIDEO" folder emptied by the video dedup above an absorbed folder)
+    changed = True
+    while changed:
+        changed = False
+        cand_keys = {P.key(c) for c in cands}
+        for folder in sorted({P.rel(f) for f in empty_folders if f},
+                             key=lambda f: (-len(P.parts(f)), f)):
+            if P.key(folder) in cand_keys or not folder:
+                continue
+            if P.key(folder) in created_keys or P.key(folder) in dir_keys \
+                    or P.key(folder) in dest_keys or excluded(folder):
+                continue
+            if any(P.is_under(folder, c) and P.key(folder) != P.key(c) for c in cands):
+                cands.append(folder)
+                changed = True
+    cands.sort(key=lambda f: (-len(P.parts(f)), f))
     for folder in cands:                     # deepest first
         # a parent can only go when every child directory goes too: a created or
         # directory-op (name-fix/relocate) child stays until a later batch
@@ -675,14 +698,22 @@ class _Builder:
         base = [m for b in blocks for m in b]
         names = [m.order_name for m in base]
         res = None
-        if len(set(names)) == len(names):
+        dup_names = len(set(names)) != len(names)
+        if not dup_names:
             meta = {m.order_name: self._meta_of(m.order_name, m.src) for m in base}
             res = self._run_analyze(names, meta)
         else:
             self.notes.append(f"{folder}: duplicate member names; series blocks used for order")
+            meta = {}
         verdict = str(self._result(res, "decision", "") or "").lower()
         order = _list_field(res, "order") if res is not None else []
         self.analyze_decisions[folder] = verdict
+        if dup_names:
+            # two members share a basename: the series parser cannot tell them apart,
+            # so fall back to the plain target/source blocks and never duplicate a member
+            if verdict in KEEP_ANALYZE:
+                return base, "keep", verdict, blocks
+            return base, "renumber", verdict, blocks
         by_name = {m.order_name: m for m in base}
         series_names = self._series_blocks(names, {m.order_name: self._meta_of(m.order_name, m.src)
                                                    for m in base}, order or names)
@@ -900,9 +931,20 @@ class _Builder:
             u_copies = [r for r in members if r != keeper and self._tier(P.parent(r)) == U]
             dc_copies = [r for r in members if r != keeper
                          and self._tier(P.parent(r)) in (D, C)]
-            if has_reencode and keeper_tier in (D, C) and u_copies:
-                # the better re-encode takes the place and name of the user copy
+            # V1: a D/C copy replaces a U copy only when *that pair* is a strictly
+            # better re-encode (dedup keeper on a reencode pair). A metadata-only or
+            # identical pair with the user copy never swaps it.
+            swap_hub = ""
+            if keeper_tier in (D, C) and u_copies:
                 hub = sorted(u_copies)[0]
+                for v in dups:
+                    if {v.a, v.b} != {keeper, hub}:
+                        continue
+                    if v.kind == "reencode" and v.keeper == keeper:
+                        swap_hub = hub
+                    break
+            if swap_hub:
+                hub = swap_hub
                 if not self._claim(hub, "dup-video"):
                     continue
                 if not self._claim(keeper, "dup-video"):
@@ -918,8 +960,18 @@ class _Builder:
                     self.file_after[keeper] = dst
                 u_copies = [r for r in u_copies if r != hub]
             else:
-                # the keeper stays where it is; plan it only once (V3)
-                self._claim(keeper, "dup-video")
+                if keeper_tier in (D, C) and u_copies:
+                    # the user copy wins: the D/C keeper is just another duplicate
+                    hub = sorted(u_copies)[0]
+                    for rel in [keeper] + dc_copies:
+                        self._add("dup-video", P.parent(rel),
+                                  self._quarantine(rel, hub),
+                                  f"{why}; kept the user-folder copy {P.name(hub)}")
+                    dc_copies = []
+                    u_copies = [r for r in u_copies if r != hub]
+                else:
+                    # the keeper stays where it is; plan it only once (V3)
+                    self._claim(keeper, "dup-video")
             for rel in dc_copies + [r for r in u_copies
                                     if P.key(P.parent(r)) == P.key(P.parent(keeper))]:
                 self._add("dup-video", P.parent(rel), self._quarantine(rel, keeper),
@@ -1960,8 +2012,12 @@ class _Builder:
             return False
         dir_srcs = {op.src for action in plan.actions for op in action.ops
                     if op.role == "dir" and op.op != "rmdir"}
-        ops = empty_folder_rmdirs(self._empty_folders(sim), emptying, created=created,
-                                  dir_op_sources=dir_srcs, is_excluded=self._excluded)
+        dir_dsts = {op.dst for action in plan.actions for op in action.ops
+                    if op.role == "dir" and op.op != "rmdir"}
+        ops = empty_folder_rmdirs(self._empty_folders(sim, origins=True), emptying,
+                                  created=created, dir_op_sources=dir_srcs,
+                                  is_excluded=self._excluded,
+                                  dir_op_dests=dir_dsts)
         if not ops:
             return False
         plan.actions.append(Action(id="cleanup-rmdir-000001", kind="cleanup",
@@ -2056,8 +2112,15 @@ class _Builder:
             units.append({"folder": folder, "mode": "target", "target": folder})
         return units
 
-    def _empty_folders(self, sim) -> list[str]:
-        dirs = {e.rel for e in sim.state.entries.values() if e.is_dir and e.area == LIB}
+    def _empty_folders(self, sim, origins: bool = False) -> list[str]:
+        """Empty library folders; ``origins`` uses the pre-plan path (for rmdir ops,
+        which run before the name-fix/relocate batches)."""
+        if origins:
+            dirs = {P.rel(e.origin) if e.origin else P.rel(e.rel)
+                    for e in sim.state.entries.values() if e.is_dir and e.area == LIB}
+        else:
+            dirs = {P.rel(e.rel) for e in sim.state.entries.values()
+                    if e.is_dir and e.area == LIB}
         used: set[str] = set()
         for e in sim.state.files(LIB):
             used.add(P.parent(e.rel))

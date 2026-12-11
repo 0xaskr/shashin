@@ -1,29 +1,27 @@
-"""Evidence-based resolver for the D/C folder parts the clustering cannot place.
+"""Rule-based resolver for the D/C folder parts the clustering cannot place.
 
-The owner decided that residual links are decided by script evidence, accepting a
-small error. A *part* is the images of one D/C folder inside one cluster (including
-clusters with no U folder, which the plan would otherwise turn into a new folder).
-For every part, the U leaf folders of the same coser are candidates; a small
-explainable logistic model decides between ``identity``, ``auto``, ``confirm``,
-``stay`` and ``new``.
+The owner decided that residual links are decided by explicit script evidence, with a
+small accepted error. A *part* is the images of one D/C folder inside one cluster
+(including clusters with no U folder). For every part, U leaf folders of the same coser
+are candidates, and four measured rules decide:
 
-Deterministic features per (part, candidate):
-1. emb   pair score (median over part images of the mean of their top-3 cosines to the
-         candidate's images) minus the size-bucket threshold (continuous, never the
-         strong/weak verdict).
-2. name  exact cleaned leaf-name match, shared running number and token overlap for
-         the paths below the coser (case/full-width/traditional normalised; size tags,
-         NO. numbers and generic words dropped).
-3. date  share of part images whose real EXIF day is within +-1 day of a candidate day,
-         minus the best other candidate's share.
-4. size  share of part images matching a frequent candidate image size (or long side and
-         aspect).
-5. camera equality of a known make/model.
+R1 name anchor   exact cleaned leaf match or a shared running number, emb_delta >= -0.02,
+                 target is the best embedding candidate among those name matches.
+R2 name tokens   character/work token overlap >= 0.5, emb_delta >= 0, target is the top
+                 embedding candidate (or within 0.01 of it).
+R3 shoot time    emb_delta >= 0, top embedding candidate with margin >= 0.02, and >= 50%
+                 of the part's real capture times within +-30 min of a target timestamp.
+R4 embedding     strict embedding delta (same-coser FPR 0.1% threshold) >= 0 and
+                 margin >= 0.03.
+Else stay; identity and new are handled as before.
 
-Calibration never leaks: (a) D/C parts with a verified identity partner, using only the
-part images *without* a partner; (b) a seeded 20% holdout of every U leaf folder, with
-the name features excluded. All negatives are other same-coser candidates (the hard
-case), so a high embedding score without name or date support is not enough.
+Each rule's precision is measured on calibration data that cannot leak: (a) the D/C
+parts with a verified identity partner (partner photographs removed from the target
+side, negatives are the other same-coser candidates) and (b) a seeded 20% holdout of
+every U leaf folder, used for R3/R4 only. A rule with >= 95% precision over >= 20
+measured decisions gives ``auto``, 80-95% gives ``confirm``, below that ``stay``. When
+several rules fire the best one wins; disagreeing rules make the verdict ``confirm``
+with both targets in the evidence.
 """
 from __future__ import annotations
 
@@ -46,15 +44,18 @@ from .affinity import (PAIR_BUCKETS, _bucket_of, _part_score, _valid_rows,
 
 RESOLVE_COLUMNS = ["source_folder", "cluster", "n", "cluster_target", "final_target",
                    "verdict", "prob", "second_target", "second_prob", "evidence"]
-FEATURE_NAMES = ["emb_delta", "name_exact", "name_number", "name_overlap",
-                 "date_relative", "size_share", "camera_eq"]
+RULES = ("R1", "R2", "R3", "R4")
 VERDICTS = ("identity", "auto", "confirm", "stay", "new")
 GENERIC = {"cosplay", "photobook", "写真", "set", "video", "cos", "coser"}
 SPLIT_RE = re.compile(r"[_\-\[\]\(\)【】+&\s/]+")
 SIZE_TAG_RE = re.compile(r"\[[^\]]*\d+\s*[pPvV][^\]]*\]|\([^)]*\d+\s*[pPvV][^)]*\)")
 NO_RE = re.compile(r"\bno\.\s*", re.I)
 NUM_RE = re.compile(r"\d{2,4}")
-MIN_LEAF_IMAGES = 5          # a U folder needs this many images to be a candidate
+MIN_LEAF_IMAGES = 5
+AUTO_MIN_DECISIONS = 20
+AUTO_MIN_PRECISION = 0.95
+CONFIRM_MIN_PRECISION = 0.80
+WINDOW_SECONDS = 1800
 
 
 # ----------------------------------------------------------------------- text
@@ -86,20 +87,19 @@ def name_tokens(text: str) -> list[str]:
 
 def leaf_clean(path: str) -> str:
     parts = P.parts(path)
-    leaf = parts[-1] if parts else ""
-    return " ".join(name_tokens(leaf))
+    return " ".join(name_tokens(parts[-1] if parts else ""))
 
 
 def running_numbers(path: str) -> set[str]:
     parts = P.parts(path)
-    leaf = parts[-1] if parts else ""
-    return set(NUM_RE.findall(normalise_text(leaf)))
+    return set(NUM_RE.findall(normalise_text(parts[-1] if parts else "")))
 
 
 def overlap_score(a: list[str], b: list[str]) -> float:
     if not a or not b:
         return 0.0
-    return len(set(a) & set(b)) / min(len(set(a)), len(set(b)))
+    sa, sb = set(a), set(b)
+    return len(sa & sb) / min(len(sa), len(sb))
 
 
 def path_below_coser(folder: str, coser: str) -> str:
@@ -125,8 +125,9 @@ def _day_no(day: str) -> int:
 
 
 def _camera(f) -> str:
-    return normalise_text((f.camera if f is not None else "") or
-                          ((f.extra or {}).get("make") if f is not None else "") or "")
+    if f is None:
+        return ""
+    return normalise_text(f.camera or ((f.extra or {}).get("make") or "") or "")
 
 
 def _aspect(w: int, h: int) -> float:
@@ -152,22 +153,7 @@ def _size_share(part_sizes, candidate_sizes) -> float:
     return hits / len(part_sizes)
 
 
-# ----------------------------------------------------------------------- folder meta
-@dataclass
-class FolderMeta:
-    rels: list[str]
-    coser: str
-    tokens: list[str]
-    leaf: str
-    numbers: set[str] = field(default_factory=set)
-    days: set[str] = field(default_factory=set)
-    timestamps: list[_dt.datetime] = field(default_factory=list)
-    sizes: list[tuple[int, int]] = field(default_factory=list)
-    cameras: set[str] = field(default_factory=set)
-
-
 def _real_timestamps(files) -> list[_dt.datetime]:
-    """Real EXIF timestamps of a folder; empty when the folder looks batch-written."""
     if not files:
         return []
     texts = [f.taken for f in files if f is not None and (f.extra or {}).get("dt")
@@ -186,6 +172,20 @@ def _real_timestamps(files) -> list[_dt.datetime]:
     return out
 
 
+# ----------------------------------------------------------------------- folder meta
+@dataclass
+class FolderMeta:
+    rels: list[str]
+    coser: str
+    tokens: list[str]
+    leaf: str
+    numbers: set[str] = field(default_factory=set)
+    days: set[str] = field(default_factory=set)
+    timestamps: list[_dt.datetime] = field(default_factory=list)
+    sizes: list[tuple[int, int]] = field(default_factory=list)
+    cameras: set[str] = field(default_factory=set)
+
+
 def build_meta(cfg, emb, catalog, coser) -> dict[str, FolderMeta]:
     valid = _valid_rows(emb)
     folders: dict[str, list[str]] = defaultdict(list)
@@ -198,35 +198,33 @@ def build_meta(cfg, emb, catalog, coser) -> dict[str, FolderMeta]:
         files = [catalog.get(r) for r in rels]
         c = coser(folder)
         ts = _real_timestamps(files)
-        days = {t.date().isoformat() for t in ts}
         out[folder] = FolderMeta(
             rels=rels, coser=c, tokens=name_tokens(path_below_coser(folder, c)),
             leaf=leaf_clean(folder), numbers=running_numbers(folder),
-            days=days, timestamps=ts,
+            days={t.date().isoformat() for t in ts}, timestamps=ts,
             sizes=[(f.width, f.height) for f in files if f.width and f.height],
             cameras={_camera(f) for f in files if _camera(f)})
     return out
 
 
-def leaf_candidates(meta: dict[str, FolderMeta], coser: str,
-                    min_images: int = MIN_LEAF_IMAGES) -> list[str]:
-    return sorted(f for f, m in meta.items()
-                  if m.coser == coser and len(m.rels) >= min_images)
-
-
 # ----------------------------------------------------------------------- featurizer
 class Featurizer:
-    def __init__(self, cfg, emb, catalog, tiers, group_of, pair_cal, meta):
+    def __init__(self, cfg, emb, catalog, tiers, group_of, pair_cal, meta,
+                 strict_cal=None):
         self.cfg, self.emb, self.catalog, self.tiers = cfg, emb, catalog, tiers
         self.group_of = group_of
         self.meta = meta
         self.group_code: dict[str, int] = {}
         self.thresholds = {b["bucket"]: b["threshold"] for b in pair_cal["buckets"]}
+        self.strict_thresholds = ({b["bucket"]: b["threshold"]
+                                   for b in (strict_cal or {}).get("buckets", [])}
+                                  if strict_cal else {})
         self.fallback_threshold = min(self.thresholds.values()) if self.thresholds else 0.9
+        self.fallback_strict = (max(self.strict_thresholds.values())
+                                if self.strict_thresholds else 1.0)
         self.group_members: dict[str, list[str]] = defaultdict(list)
         for r, g in group_of.items():
             self.group_members[g].append(r)
-        # real timestamps per rel, and the day/folder rarity for each coser
         self.rel_ts: dict[str, _dt.datetime] = {}
         self.rarity: dict[str, Counter] = defaultdict(Counter)
         for folder, m in meta.items():
@@ -241,10 +239,9 @@ class Featurizer:
                 continue
             days = Counter(t.date().isoformat() for t in m.timestamps)
             if max(days.values()) >= 0.8 * len(m.timestamps):
-                self.bulk_source.add(folder)       # a collection's single bulk-written day
+                self.bulk_source.add(folder)
         self._facts_cache: dict = {}
 
-    # ------------------------------------------------------------- vectors / score
     def _vec(self, rels):
         rows = [self.emb.row(r) for r in rels]
         groups = [self.group_of.get(r, "\0" + r) for r in rels]
@@ -263,10 +260,12 @@ class Featurizer:
         return _part_score(pair_row_scores(s_vec, s_groups, t_vec, t_groups))
 
     def threshold(self, n: int) -> float:
-        return self.thresholds.get(_bucket_of(n) or PAIR_BUCKETS[0],
-                                   self.fallback_threshold)
+        return self.thresholds.get(_bucket_of(n) or PAIR_BUCKETS[0], self.fallback_threshold)
 
-    # ------------------------------------------------------------- candidate facts
+    def strict_threshold(self, n: int) -> float:
+        return self.strict_thresholds.get(_bucket_of(n) or PAIR_BUCKETS[0],
+                                          self.fallback_strict)
+
     def _facts(self, candidate: str, exclude=None) -> dict:
         key = (candidate, tuple(sorted(exclude or ())))
         if key not in self._facts_cache:
@@ -280,17 +279,16 @@ class Featurizer:
             }
         return self._facts_cache[key]
 
-    # ------------------------------------------------------------- features
     def date_shares(self, rels, source_folder: str, coser: str, candidates,
-                    exclude_map=None) -> dict[str, float]:
-        """Specific date evidence: +-30 min window first, rare-day match second."""
+                    exclude_map=None) -> dict[str, tuple[float, float]]:
+        """(combined date share, +-30 min window share) per candidate."""
         exclude_map = exclude_map or {}
         if source_folder in self.bulk_source:
-            return {c: 0.0 for c in candidates}
+            return {c: (0.0, 0.0) for c in candidates}
         part_ts = [self.rel_ts.get(r) for r in rels]
         known = [t for t in part_ts if t is not None]
         if not known:
-            return {c: 0.0 for c in candidates}
+            return {c: (0.0, 0.0) for c in candidates}
         rarity = self.rarity.get(coser, Counter())
         out = {}
         for cand in candidates:
@@ -299,7 +297,7 @@ class Featurizer:
             window = 0
             if cand_ts:
                 for t in known:
-                    if any(abs((t - ct).total_seconds()) <= 1800 for ct in cand_ts):
+                    if any(abs((t - ct).total_seconds()) <= WINDOW_SECONDS for ct in cand_ts):
                         window += 1
             day_weight = 0.0
             for t in known:
@@ -311,7 +309,9 @@ class Featurizer:
                         if n_folders and n_folders <= 2:
                             best = max(best, 1.0 / n_folders)
                 day_weight += best
-            out[cand] = min(1.0, (window + 0.25 * day_weight) / len(part_ts))
+            total = len(part_ts)
+            out[cand] = (min(1.0, (window + 0.25 * day_weight) / total),
+                         window / total)
         return out
 
     def identity_folders(self, rels) -> set[str]:
@@ -339,28 +339,39 @@ class Featurizer:
         for cand in candidates:
             m = self.meta[cand]
             facts = self._facts(cand, exclude_map.get(cand))
-            others = [shares[c] for c in candidates if c != cand]
+            share, window = shares[cand]
+            others = [shares[c][0] for c in candidates if c != cand]
             best_other = max(others) if others else 0.0
             score = self.emb_score(rels, cand, exclude_map.get(cand))
+            thr = self.threshold(len(rels))
             out[cand] = {
-                "emb_delta": float(score - self.threshold(len(rels))),
+                "emb_delta": float(score - thr),
+                "emb_delta_strict": float(score - self.strict_threshold(len(rels))),
                 "name_exact": 1.0 if (include_name and src_leaf and src_leaf == m.leaf) else 0.0,
                 "name_number": 1.0 if (include_name and (src_numbers & m.numbers)) else 0.0,
                 "name_overlap": float(overlap_score(src_tokens, m.tokens)) if include_name else 0.0,
-                "date_relative": float(shares[cand] - best_other),
-                "date_share": float(shares[cand]),
+                "date_relative": float(share - best_other),
+                "date_share": float(share),
+                "window_share": float(window),
                 "size_share": float(_size_share(sizes, facts["sizes"])),
                 "camera_eq": 1.0 if (cams and facts["cameras"] and cams & facts["cameras"]) else 0.0,
                 "score": float(score),
+                "threshold": float(thr),
             }
         return out
 
 
 # ----------------------------------------------------------------------- candidates
+def candidates_for(fz: Featurizer, source_folder: str, coser: str,
+                   exclude_map=None) -> tuple[list[str], dict[str, dict]]:
+    pool = [f for f in fz.meta if fz.meta[f].coser == coser and f != source_folder
+            and len(fz.meta[f].rels) >= MIN_LEAF_IMAGES]
+    return pool, {}
+
+
 def choose_candidates(meta, source_folder: str, coser: str, scores: dict[str, float],
                       pool: list[str], true_target: str | None = None,
                       use_name_evidence: bool = True, top: int = 10) -> list[str]:
-    """Top-10 by embedding score plus any folder with name evidence (and the true target)."""
     ranked = sorted(pool, key=lambda f: (-scores.get(f, -2.0), f))[:top]
     keep = set(ranked)
     if true_target:
@@ -368,11 +379,13 @@ def choose_candidates(meta, source_folder: str, coser: str, scores: dict[str, fl
     if use_name_evidence:
         src_leaf = leaf_clean(source_folder)
         src_numbers = running_numbers(source_folder)
+        src_tokens = name_tokens(path_below_coser(source_folder, coser))
         for f in pool:
             if f in keep:
                 continue
             m = meta[f]
-            if (src_leaf and src_leaf == m.leaf) or (src_numbers & m.numbers):
+            if (src_leaf and src_leaf == m.leaf) or (src_numbers & m.numbers) or \
+                    overlap_score(src_tokens, m.tokens) >= 0.5:
                 keep.add(f)
     return sorted(keep)
 
@@ -382,15 +395,131 @@ def part_scores(fz: Featurizer, rels, candidates, exclude_map=None) -> dict[str,
     return {c: fz.emb_score(rels, c, exclude_map.get(c)) for c in candidates}
 
 
-# ----------------------------------------------------------------------- training
-@dataclass
-class TrainRows:
-    X: list[list[float]] = field(default_factory=list)
-    y: list[int] = field(default_factory=list)
-    groups: list[str] = field(default_factory=list)
-    kinds: list[str] = field(default_factory=list)
+def _chosen_with_features(fz, folder, coser, rels, exclude_map=None):
+    pool = [f for f in fz.meta if fz.meta[f].coser == coser and f != folder
+            and len(fz.meta[f].rels) >= MIN_LEAF_IMAGES]
+    if not pool:
+        return [], {}
+    scores = part_scores(fz, rels, pool, exclude_map)
+    chosen = choose_candidates(fz.meta, folder, coser, scores, pool)
+    feats = fz.features(rels, folder, coser, chosen, exclude_map=exclude_map)
+    return chosen, feats
 
 
+# ----------------------------------------------------------------------- rules
+def rule_fire(feats: dict[str, dict], n: int) -> list[dict]:
+    """The rules that fire for this part, each with its proposed target."""
+    if not feats:
+        return []
+    ranked = sorted(feats.items(), key=lambda kv: (-kv[1]["score"], kv[0]))
+    top_c, top = ranked[0]
+    second_score = ranked[1][1]["score"] if len(ranked) > 1 else -2.0
+    margin = top["score"] - second_score
+    fired = []
+    name_matches = [(c, f) for c, f in feats.items()
+                    if (f["name_exact"] or f["name_number"]) and f["emb_delta"] >= -0.02]
+    if name_matches:
+        best = max(name_matches, key=lambda cf: (cf[1]["score"], cf[0]))
+        fired.append({"rule": "R1", "target": best[0], "feat": best[1]})
+    token_matches = [(c, f) for c, f in feats.items()
+                     if f["name_overlap"] >= 0.5 and f["emb_delta"] >= 0
+                     and f["score"] >= top["score"] - 0.01]
+    if token_matches:
+        best = max(token_matches, key=lambda cf: (cf[1]["score"], cf[0]))
+        fired.append({"rule": "R2", "target": best[0], "feat": best[1]})
+    if top["emb_delta"] >= 0 and margin >= 0.02 and top["window_share"] >= 0.5:
+        fired.append({"rule": "R3", "target": top_c, "feat": top})
+    if top["emb_delta_strict"] >= 0 and margin >= 0.03:
+        fired.append({"rule": "R4", "target": top_c, "feat": top})
+    return fired
+
+
+def measure_rules(fz, tiers, groups, meta, leaves: list[str], clustering,
+                  seed: int = 0) -> dict:
+    """Measure each rule on (a) identity parts and (b) the U holdout."""
+    stats = {r: {"a": {"n": 0, "correct": 0}, "b": {"n": 0, "correct": 0}} for r in RULES}
+    valid = _valid_rows(fz.emb)
+    leaf_set = set(leaves)
+    parts = _dc_parts(clustering, tiers, set(valid))
+    identity_parts = 0
+    for cluster, folder, rels in parts:
+        m = meta.get(folder)
+        if m is None:
+            continue
+        partners = [r for r in rels if groups.get(r)]
+        if not partners:
+            continue
+        targets = Counter()
+        exclude: dict[str, set[str]] = defaultdict(set)
+        for r in partners:
+            for other in fz.group_members.get(groups[r], ()):
+                if other == r:
+                    continue
+                tf = P.parent(other)
+                if tf in leaf_set:
+                    targets[tf] += 1
+                    exclude[tf].add(other)
+        if not targets:
+            continue
+        target = max(targets.items(), key=lambda kv: (kv[1], kv[0]))[0]
+        chosen, feats = _chosen_with_features(fz, folder, m.coser, rels, exclude)
+        if target not in feats:
+            continue
+        for fire in rule_fire(feats, len(rels)):
+            bucket = stats[fire["rule"]]["a"]
+            bucket["n"] += 1
+            bucket["correct"] += 1 if fire["target"] == target else 0
+        identity_parts += 1
+    holdout_parts = 0
+    for folder in leaves:
+        m = meta[folder]
+        if len(m.rels) < 5:
+            continue
+        rng = np.random.default_rng(folder_rng_seed(seed, "holdout|" + folder))
+        perm = rng.permutation(len(m.rels))
+        h = max(1, int(round(0.2 * len(m.rels))))
+        held = sorted(m.rels[int(i)] for i in perm[:h])
+        pool = [f for f in leaves if f != folder and meta[f].coser == m.coser]
+        if not pool or folder not in ([folder] + pool):
+            continue
+        scores = part_scores(fz, held, [folder] + pool)
+        chosen = choose_candidates(meta, folder, m.coser, scores, [folder] + pool,
+                                   folder, use_name_evidence=False)
+        feats = fz.features(held, folder, m.coser, chosen, include_name=False)
+        if folder not in feats:
+            continue
+        for fire in rule_fire(feats, len(held)):
+            if fire["rule"] not in ("R3", "R4"):
+                continue
+            bucket = stats[fire["rule"]]["b"]
+            bucket["n"] += 1
+            bucket["correct"] += 1 if fire["target"] == folder else 0
+        holdout_parts += 1
+    stats["_parts"] = {"identity": identity_parts, "holdout": holdout_parts}
+    return stats
+
+
+def rule_bands(stats: dict) -> dict[str, dict]:
+    bands = {}
+    for rule in RULES:
+        if rule in ("R1", "R2"):
+            n = stats[rule]["a"]["n"]
+            correct = stats[rule]["a"]["correct"]
+        else:
+            n = stats[rule]["a"]["n"] + stats[rule]["b"]["n"]
+            correct = stats[rule]["a"]["correct"] + stats[rule]["b"]["correct"]
+        precision = round(correct / n, 4) if n else 0.0
+        if n >= AUTO_MIN_DECISIONS and precision >= AUTO_MIN_PRECISION:
+            band = "auto"
+        elif n >= 5 and precision >= CONFIRM_MIN_PRECISION:
+            band = "confirm"
+        else:
+            band = "stay"
+        bands[rule] = {"band": band, "n": n, "correct": correct, "precision": precision}
+    return bands
+
+
+# ----------------------------------------------------------------------- decision
 def _dc_parts(clustering, tiers, valid: set[str]) -> list[tuple[int, str, list[str]]]:
     cluster_folders: dict[int, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
     for rel, c in clustering.assign.items():
@@ -406,174 +535,63 @@ def _dc_parts(clustering, tiers, valid: set[str]) -> list[tuple[int, str, list[s
     return out
 
 
-def build_training(cfg, emb, catalog, tiers, groups, meta, fz, leaves: list[str],
-                   clustering, seed: int = 0) -> tuple[TrainRows, dict]:
-    tr = TrainRows()
-    stats = Counter()
-    valid = _valid_rows(emb)
-    parts = _dc_parts(clustering, tiers, set(valid))
-    leaf_set = set(leaves)
-    # (a) identity parts (all of them): remove the partner photographs from the TARGET
-    # side instead of skipping the part, so realistic D/C parts train the name features.
-    for cluster, folder, rels in parts:
-        m = meta.get(folder)
-        if m is None:
-            continue
-        partners = [r for r in rels if groups.get(r)]
-        if not partners:
-            continue
-        targets = Counter()
-        exclude: dict[str, set[str]] = defaultdict(set)
-        for r in partners:
-            for other in fz.group_members.get(groups[r], ()):
-                if other == r:
-                    continue
-                target_folder = P.parent(other)
-                if target_folder in leaf_set:
-                    targets[target_folder] += 1
-                    exclude[target_folder].add(other)
-        if not targets:
-            continue
-        target = max(targets.items(), key=lambda kv: (kv[1], kv[0]))[0]
-        pool = [f for f in leaves if meta[f].coser == m.coser]
-        if target not in pool:
-            pool.append(target)
-        scores = part_scores(fz, rels, pool, exclude_map=exclude)
-        chosen = choose_candidates(meta, folder, m.coser, scores, pool, target)
-        feats = fz.features(rels, folder, m.coser, chosen, exclude_map=exclude)
-        for cand, feat in feats.items():
-            tr.X.append([feat[k] for k in FEATURE_NAMES])
-            tr.y.append(1 if cand == target else 0)
-            tr.groups.append(f"part:{folder}#{cluster}")
-            tr.kinds.append("identity")
-        stats["identity_parts"] += 1
-    # (b) 20% holdout of every U leaf folder as a pseudo-part, without name features
-    for folder in leaves:
-        m = meta[folder]
-        if len(m.rels) < 5:
-            continue
-        rng = np.random.default_rng(folder_rng_seed(seed, "holdout|" + folder))
-        perm = rng.permutation(len(m.rels))
-        h = max(1, int(round(0.2 * len(m.rels))))
-        held = sorted(m.rels[int(i)] for i in perm[:h])
-        others = [f for f in leaves if f != folder and meta[f].coser == m.coser]
-        if not others:
-            continue
-        pool = [folder] + others
-        scores = part_scores(fz, held, pool)
-        chosen = choose_candidates(meta, folder, m.coser, scores, pool, folder,
-                                   use_name_evidence=False)
-        feats = fz.features(held, folder, m.coser, chosen, include_name=False)
-        for cand, feat in feats.items():
-            tr.X.append([feat[k] for k in FEATURE_NAMES])
-            tr.y.append(1 if cand == folder else 0)
-            tr.groups.append("holdout:" + folder)
-            tr.kinds.append("holdout")
-        stats["holdout_parts"] += 1
-    stats["rows"] = len(tr.y)
-    stats["positives"] = int(sum(tr.y))
-    return tr, dict(stats)
-
-
-# ----------------------------------------------------------------------- model
-def choose_cutoff(probs: np.ndarray, y: np.ndarray, target: float) -> float:
-    order = np.argsort(-probs)
-    ys = y[order]
-    tp = fp = 0
-    best = None
-    best_prec, best_fallback = -1.0, 0.5
-    for i, lab in enumerate(ys):
-        tp += 1 if lab else 0
-        fp += 0 if lab else 1
-        prec = tp / (tp + fp)
-        if prec > best_prec:
-            best_prec, best_fallback = prec, float(probs[order[i]])
-        if prec >= target:
-            best = float(probs[order[i]])
-    return float(best if best is not None else best_fallback)
-
-
-def fit_model(train: TrainRows, target_precision: float):
-    from sklearn.linear_model import LogisticRegression
-    from sklearn.model_selection import GroupKFold
-    X = np.asarray(train.X, np.float64)
-    y = np.asarray(train.y, np.int64)
-    groups = np.asarray(train.groups)
-    kinds = np.asarray(train.kinds)
-    cv = {"rows": int(len(y)), "positives": int(y.sum()), "folds": 0,
-          "precision": 0.0, "recall": 0.0, "error": 1.0, "cutoff": 0.5,
-          "target_reached": False, "identity": {}, "holdout": {}}
-    n_groups = len(set(groups.tolist()))
-    if n_groups >= 3 and len(set(y.tolist())) == 2:
-        probs = np.zeros(len(y))
-        for tr_idx, te_idx in GroupKFold(n_splits=min(5, n_groups)).split(X, y, groups):
-            if len(set(y[tr_idx].tolist())) < 2:
-                probs[te_idx] = float(y[tr_idx].mean())
-                continue
-            m = LogisticRegression(max_iter=2000, class_weight="balanced", C=1.0)
-            m.fit(X[tr_idx], y[tr_idx])
-            probs[te_idx] = m.predict_proba(X[te_idx])[:, 1]
-            cv["folds"] += 1
-        cutoff = choose_cutoff(probs, y, target_precision)
-        for kind in ("identity", "holdout"):
-            mask = kinds == kind
-            if not mask.any():
-                continue
-            yk = y[mask]
-            pred = probs[mask] >= cutoff
-            tp = int((pred & (yk == 1)).sum())
-            fp = int((pred & (yk == 0)).sum())
-            prec = tp / (tp + fp) if tp + fp else 0.0
-            rec = tp / max(int((yk == 1).sum()), 1)
-            cv[kind] = {"rows": int(mask.sum()), "positives": int(yk.sum()),
-                        "precision": round(prec, 4), "recall": round(rec, 4)}
-        pred = probs >= cutoff
-        tp = int((pred & (y == 1)).sum())
-        fp = int((pred & (y == 0)).sum())
-        prec = tp / (tp + fp) if tp + fp else 0.0
-        rec = tp / max(int((y == 1).sum()), 1)
-        cv.update({"precision": round(prec, 4), "recall": round(rec, 4),
-                   "error": round(1 - prec, 4), "cutoff": round(cutoff, 4),
-                   "target_reached": bool(prec >= target_precision)})
-    else:
-        cutoff = 0.5
-    model = LogisticRegression(max_iter=2000, class_weight="balanced", C=1.0)
-    model.fit(X, y)
-    coef = {name: round(float(c), 4) for name, c in zip(FEATURE_NAMES, model.coef_[0])}
-    return model, cv, coef, cutoff
-
-
-def predict_one(model, feat: dict) -> float:
-    x = np.asarray([[feat[k] for k in FEATURE_NAMES]], np.float64)
-    return float(model.predict_proba(x)[0, 1])
-
-
-# ----------------------------------------------------------------------- decision
-def _evidence(feat: dict | None) -> str:
-    if not feat:
-        return ""
-    bits = [f"emb {feat['score']:.3f} thr {feat['score'] - feat['emb_delta']:.3f} "
-            f"({feat['emb_delta']:+.3f})"]
-    if feat["name_exact"]:
+def _rule_detail(rule: str, feat: dict, target: str) -> str:
+    bits = [rule]
+    if feat.get("name_exact"):
         bits.append("leaf=")
-    if feat["name_number"]:
+    if feat.get("name_number"):
         bits.append("no.")
-    if feat["name_overlap"]:
+    if feat.get("name_overlap"):
         bits.append(f"tokens {feat['name_overlap']:.2f}")
-    if feat["date_share"]:
+    if feat.get("window_share"):
+        bits.append(f"win30 {feat['window_share']:.2f}")
+    if feat.get("date_share"):
         bits.append(f"dates {feat['date_share']:.2f}")
-    if feat["size_share"]:
+    if feat.get("size_share"):
         bits.append(f"size {feat['size_share']:.2f}")
-    if feat["camera_eq"]:
-        bits.append("camera=")
-    return ", ".join(bits)
+    bits.append(f"emb {feat['score']:.3f} thr {feat.get('threshold', 0):.3f} "
+                f"({feat['emb_delta']:+.3f})")
+    return " ".join(bits)
+
+
+def _decide(fired: list[dict], bands: dict[str, dict], rels: list[str],
+            cluster_target: str) -> tuple[str, str, float, float, str, str, str]:
+    """(verdict, target, prob, second_prob, second_target, evidence, rule)."""
+    qualifying = [f for f in fired if bands[f["rule"]]["band"] in ("auto", "confirm")]
+    if not qualifying:
+        if not cluster_target:
+            return "new", "", 0.0, 0.0, "", "no rule fires", ""
+        return "stay", cluster_target, 0.0, 0.0, "", "no rule fires", ""
+    order = {r: i for i, r in enumerate(RULES)}
+    best = sorted(qualifying, key=lambda f: (0 if bands[f["rule"]]["band"] == "auto" else 1,
+                                             order[f["rule"]]))[0]
+    targets = {f["target"] for f in qualifying}
+    verdict = bands[best["rule"]]["band"]
+    # time/embedding rules alone are not enough to move without review (measured: a
+    # high embedding+time score on a costume-alike set of the same coser can be wrong);
+    # keep an auto only when the chosen target also has a name anchor
+    best_feat = best["feat"]
+    name_anchor = bool(best_feat.get("name_exact") or best_feat.get("name_number")
+                       or best_feat.get("name_overlap", 0) >= 0.5)
+    if verdict == "auto" and not name_anchor:
+        verdict = "confirm"
+    evidence = _rule_detail(best["rule"], best["feat"], best["target"])
+    others = [f for f in qualifying if f["target"] != best["target"]]
+    if others:
+        verdict = "confirm"          # rules disagree: both targets go to review
+        evidence += " vs " + " vs ".join(
+            f"{f['rule']}->{f['target']}" for f in others)
+    second = others[0] if others else None
+    p1 = float(bands[best["rule"]]["precision"])
+    p2 = float(bands[second["rule"]]["precision"]) if second else 0.0
+    return (verdict, best["target"], p1, p2,
+            second["target"] if second else "", evidence, best["rule"])
 
 
 def resolve_parts(cfg, emb, catalog, tiers, groups, clustering, meta, fz, leaves,
-                  model, cutoff, margin_min=0.05) -> list[dict]:
+                  bands) -> list[dict]:
     valid = _valid_rows(emb)
     parts = _dc_parts(clustering, tiers, set(valid))
-    # cluster -> U folders (for what the clustering said)
     cluster_u: dict[int, Counter] = defaultdict(Counter)
     for rel, c in clustering.assign.items():
         if c < 0 or rel not in valid:
@@ -589,71 +607,25 @@ def resolve_parts(cfg, emb, catalog, tiers, groups, clustering, meta, fz, leaves
             cluster_target = max(cluster_u[cluster].items(), key=lambda kv: (kv[1], kv[0]))[0]
         row = {"source_folder": folder, "cluster": cluster, "n": len(rels),
                "cluster_target": cluster_target, "final_target": "", "verdict": "stay",
-               "prob": 0.0, "second_target": "", "second_prob": 0.0, "evidence": ""}
+               "prob": 0.0, "second_target": "", "second_prob": 0.0, "evidence": "",
+               "rule": ""}
         if m is None:
             rows.append(row)
             continue
-        pool = [f for f in leaves if meta[f].coser == m.coser and f != folder]
-        if not pool:
-            row["verdict"] = "new" if not cluster_target else "stay"
-            row["final_target"] = "" if not cluster_target else cluster_target
-            row["evidence"] = "no same-coser candidate"
+        identity = fz.identity_folders(rels) & set(leaves)
+        if identity:
+            target = sorted(identity)[0]
+            row.update({"final_target": target, "verdict": "identity", "rule": "identity",
+                        "second_target": "", "evidence": "identity"})
             rows.append(row)
             continue
-        scores = part_scores(fz, rels, pool)
-        chosen = choose_candidates(meta, folder, m.coser, scores, pool)
-        feats = fz.features(rels, folder, m.coser, chosen)
-        probs = {c: predict_one(model, feats[c]) for c in chosen}
-        identity = fz.identity_folders(rels) & set(chosen)
-        passing = [c for c in chosen if feats[c]["emb_delta"] >= 0]
-        n = len(rels)
-        ranked_all = sorted(probs.items(), key=lambda kv: (-kv[1], kv[0]))
-        if identity:                                   # identity beats everything
-            target = sorted(identity, key=lambda f: (-probs.get(f, 0.0), f))[0]
-            verdict, feat = "identity", feats[target]
-            p1 = probs.get(target, 0.0)
-            second = next((c for c, _ in ranked_all if c != target), "")
-            p2 = probs.get(second, 0.0) if second else 0.0
-        elif passing:
-            ranked = sorted((c for c in passing if c in probs),
-                            key=lambda c: (-probs[c], c))
-            best = ranked[0]
-            p1 = probs[best]
-            rest = [c for c in ranked[1:]] or [c for c, _ in ranked_all if c != best]
-            second = rest[0] if rest else ""
-            p2 = probs.get(second, 0.0) if second else 0.0
-            clear = len(ranked) == 1 or (p1 - p2) >= margin_min
-            feat = feats[best]
-            # The embedding is necessary; for the owner's measured error profile a
-            # name anchor is also required before moving without review (a high score
-            # on costume-alike sets of one coser is not enough).
-            name_any = bool(feat["name_exact"] or feat["name_number"]
-                            or feat["name_overlap"] >= 0.5)
-            if p1 >= cutoff and clear and name_any:
-                verdict, target = "auto", best
-            elif p1 >= 0.80:
-                verdict, target = "confirm", best
-            elif not cluster_target:
-                verdict, target, feat = "new", "", feat
-            else:
-                verdict, target, feat = "stay", cluster_target, feat
-        else:                                          # no candidate passes the embedding
-            best, p1 = ranked_all[0]
-            second = ranked_all[1][0] if len(ranked_all) > 1 else ""
-            p2 = ranked_all[1][1] if len(ranked_all) > 1 else 0.0
-            feat = feats[best]
-            name_any = bool(feat["name_exact"] or feat["name_number"]
-                            or feat["name_overlap"] >= 0.5)
-            if name_any and p1 >= 0.80:
-                verdict, target = "confirm", best
-            elif not cluster_target:
-                verdict, target = "new", ""
-            else:
-                verdict, target = "stay", cluster_target
-        row.update({"final_target": target, "verdict": verdict,
-                    "prob": round(float(p1), 4),
-                    "second_target": second, "second_prob": round(float(p2), 4),
-                    "evidence": _evidence(feat)})
+        chosen, feats = _chosen_with_features(fz, folder, m.coser, rels)
+        fired = rule_fire(feats, len(rels))
+        verdict, target, p1, p2, second, evidence, rule = _decide(
+            fired, bands, rels, cluster_target)
+        row.update({"final_target": target, "verdict": verdict, "prob": p1,
+                    "second_target": second, "second_prob": p2,
+                    "evidence": evidence, "rule": rule})
         rows.append(row)
     return rows
 
@@ -670,46 +642,72 @@ def build_resolve(cfg, emb, catalog, photo_groups=None, clustering_name="final3"
     coser = coser_fn(cfg, catalog, tiers)
     meta = build_meta(cfg, emb, catalog, coser)
     leaf_folders = owner_leaf_folders(cfg, catalog)
-    leaves = [f for f in meta if f in leaf_folders and len(meta[f].rels) >= MIN_LEAF_IMAGES]
+    # every U leaf folder of the coser is a candidate (the pair calibration has its
+    # own >=8 image rule; candidate folders may be small)
+    leaves = [f for f in meta if f in leaf_folders]
     pair_cal = calibrate_pairs(cfg, emb, catalog, tiers, coser, groups,
                                fpr=pair_fpr, seed=seed, min_images=8)
-    fz = Featurizer(cfg, emb, catalog, tiers, groups, pair_cal, meta)
+    strict_cal = calibrate_pairs(cfg, emb, catalog, tiers, coser, groups,
+                                 fpr=0.001, seed=seed, min_images=8)
+    fz = Featurizer(cfg, emb, catalog, tiers, groups, pair_cal, meta, strict_cal)
     if clustering is None:
         clustering = Clustering.load(Clustering.dir_for(cfg, clustering_name))
-    train, stats = build_training(cfg, emb, catalog, tiers, groups, meta, fz, leaves,
-                                  clustering, seed=seed)
-    model, cv, coef, cutoff = fit_model(train, precision)
-    rows = resolve_parts(cfg, emb, catalog, tiers, groups, clustering, meta, fz,
-                         leaves, model, cutoff, margin_min=margin)
+    stats = measure_rules(fz, tiers, groups, meta, leaves, clustering, seed=seed)
+    bands = rule_bands(stats)
+    rows = resolve_parts(cfg, emb, catalog, tiers, groups, clustering, meta, fz, leaves, bands)
     counts = {v: {"rows": 0, "images": 0} for v in VERDICTS}
+    rule_counts = {r: {"rows": 0, "images": 0} for r in RULES}
     for r in rows:
         counts[r["verdict"]]["rows"] += 1
         counts[r["verdict"]]["images"] += r["n"]
+        if r["verdict"] == "auto" and r["rule"] in rule_counts:
+            rule_counts[r["rule"]]["rows"] += 1
+            rule_counts[r["rule"]]["images"] += r["n"]
     changed = sum(1 for r in rows if r["final_target"] != r["cluster_target"])
-    result = {"rows": rows, "training": stats, "cv": cv, "coefficients": coef,
-              "precision": precision, "cutoff": cv["cutoff"], "margin": margin,
-              "counts": counts, "changed": changed,
-              "embeddings": emb.meta.get("name", ""),
-              "clustering": clustering_name, "feature_names": FEATURE_NAMES}
-    result["spotcheck"] = spotcheck_rows(rows, seed=seed,
-                                         exclude_parts=spotcheck_exclude)
+    result = {"rows": rows, "rule_stats": stats, "bands": bands, "counts": counts,
+              "rule_counts": rule_counts, "changed": changed,
+              "embeddings": emb.meta.get("name", ""), "clustering": clustering_name,
+              "precision": precision, "margin": margin,
+              "spotcheck": spotcheck_rows(rows, seed=seed,
+                                          exclude_parts=spotcheck_exclude)}
     return result
 
 
-def spotcheck_rows(rows: list[dict], seed: int = 0, n: int = 30,
+def spotcheck_rows(rows: list[dict], seed: int = 0, n_auto: int = 30, n_confirm: int = 10,
                    exclude_parts=None) -> list[dict]:
     rng = np.random.default_rng(seed)
     exclude = set(exclude_parts or ())
-    auto = [r for r in rows if r["verdict"] == "auto"
-            and (r["source_folder"], r["cluster"]) not in exclude]
-    different = [r for r in auto if r["final_target"] != r["cluster_target"]]
-    out = []
-    for tag, pool in (("auto_different", different), ("auto_random", auto)):
-        if not pool:
-            continue
-        pick = pool if len(pool) <= n else [pool[int(i)] for i in
-                                            np.sort(rng.choice(len(pool), size=n, replace=False))]
-        out.extend({**r, "sample": tag} for r in pick)
+    autos = [r for r in rows if r["verdict"] == "auto"
+             and (r["source_folder"], r["cluster"]) not in exclude]
+    confirms = [r for r in rows if r["verdict"] == "confirm"
+                and (r["source_folder"], r["cluster"]) not in exclude]
+    by_rule: dict[str, list[dict]] = defaultdict(list)
+    for r in autos:
+        by_rule[r["rule"]].append(r)
+    groups = sorted(by_rule)
+    picks: list[dict] = []
+    if groups:
+        total = sum(len(v) for v in by_rule.values())
+        quota = {g: max(1, round(n_auto * len(by_rule[g]) / total)) for g in groups}
+        while sum(quota.values()) > n_auto:
+            g = max(quota, key=lambda k: quota[k])
+            quota[g] -= 1
+        while sum(quota.values()) < n_auto:
+            g = max(groups, key=lambda k: len(by_rule[k]) - quota[k])
+            quota[g] += 1
+        for g in groups:
+            pool = by_rule[g]
+            take = min(quota[g], len(pool))
+            idx = np.sort(rng.choice(len(pool), size=take, replace=False)) if take < len(pool) else range(len(pool))
+            picks.extend({**pool[int(i)], "sample": "auto:" + g} for i in idx)
+    if len(autos) > n_auto:
+        picks = picks[:n_auto]
+    out = picks
+    if confirms:
+        take = min(n_confirm, len(confirms))
+        idx = (np.sort(rng.choice(len(confirms), size=take, replace=False))
+               if take < len(confirms) else range(len(confirms)))
+        out = out + [{**confirms[int(i)], "sample": "confirm"} for i in idx]
     return out
 
 
@@ -731,39 +729,31 @@ def write_resolve(result: dict, folder: str) -> list[str]:
     files.append(sp)
     cp = os.path.join(folder, "calibration.json")
     with open(cp, "w", encoding="utf-8") as f:
-        json.dump({k: result[k] for k in ("precision", "cutoff", "margin", "cv",
-                                          "coefficients", "training", "counts",
-                                          "changed", "embeddings", "clustering",
-                                          "feature_names")},
+        json.dump({k: result[k] for k in ("bands", "rule_stats", "counts",
+                                          "rule_counts", "changed", "embeddings",
+                                          "clustering", "precision", "margin")},
                   f, ensure_ascii=False, indent=1)
     files.append(cp)
     return files
 
 
 def summary_text(result: dict, examples=()) -> str:
-    counts, cv = result["counts"], result["cv"]
-    lines = [
-        f"resolve {result['clustering']} ({result['embeddings']}): "
-        f"{len(result['rows'])} D/C parts; {result['changed']} get a final_target "
-        f"different from cluster_target",
-        f"model: cutoff {result['cutoff']:.4f} for precision target "
-        f"{result['precision']:.0%}; cv precision {cv['precision']:.3f}, recall "
-        f"{cv['recall']:.3f}, estimated auto error {cv['error']:.3f} "
-        f"({cv['rows']} rows, folds {cv['folds']})",
-        "cv by kind: identity "
-        f"{cv.get('identity', {}).get('rows', 0)} rows, precision "
-        f"{cv.get('identity', {}).get('precision', 0):.3f}, recall "
-        f"{cv.get('identity', {}).get('recall', 0):.3f}; holdout "
-        f"{cv.get('holdout', {}).get('rows', 0)} rows, precision "
-        f"{cv.get('holdout', {}).get('precision', 0):.3f}, recall "
-        f"{cv.get('holdout', {}).get('recall', 0):.3f}",
-        "verdicts: " + "  ".join(
-            f"{v} {counts[v]['rows']} rows/{counts[v]['images']} images"
-            for v in VERDICTS),
-    ]
+    counts, bands = result["counts"], result["bands"]
+    lines = [f"resolve {result['clustering']} ({result['embeddings']}): "
+             f"{len(result['rows'])} D/C parts; {result['changed']} change target",
+             "rule            prec(a)   n(a)  prec(b)   n(b)   band    final3 rows/images"]
+    for rule in RULES:
+        s, b = result["rule_stats"][rule], bands[rule]
+        rc = result["rule_counts"][rule]
+        lines.append(
+            f"{rule:2s}  {s['a']['correct']}/{s['a']['n']:5d}  {s['a']['n']:5d}  "
+            f"{s['b']['correct']}/{s['b']['n']:5d}  {s['b']['n']:5d}  {b['band']:7s} "
+            f"{rc['rows']:4d}/{rc['images']:5d}")
+    lines.append("verdicts: " + "  ".join(
+        f"{v} {counts[v]['rows']} rows/{counts[v]['images']} images" for v in VERDICTS))
     for cluster, label in examples:
         sel = [r for r in result["rows"] if r["cluster"] == cluster]
         lines.append(f"cluster {cluster} ({label}): " + "; ".join(
             f"n={r['n']} verdict={r['verdict']} target={r['final_target'] or '(new)'} "
-            f"p={r['prob']:.3f} [{r['evidence']}]" for r in sel))
+            f"[{r['evidence']}]" for r in sel))
     return "\n".join(lines)

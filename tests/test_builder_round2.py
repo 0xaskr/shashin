@@ -102,6 +102,14 @@ def test_empty_folder_rmdirs_are_deepest_first_and_bounded(tmp_path):
     assert ops3 == []
     # nothing outside the emptying unit is touched
     assert all(op.src.startswith("A/B") for op in ops2)
+    # an empty sub-folder of a candidate goes too, even when no unit names it
+    ops4 = empty_folder_rmdirs(empty_folders=["P/VID", "P"], emptying_units=["P/1"],
+                               created=[], dir_op_sources=[])
+    assert [op.src for op in ops4] == ["P/VID", "P"]
+    # a directory-op destination is only created by a later batch: never rmdir it
+    ops5 = empty_folder_rmdirs(empty_folders=["Q"], emptying_units=["Q"],
+                               dir_op_sources=[], dir_op_dests=["Q"])
+    assert ops5 == []
 
 
 # ---------------------------------------------------------------- 6 why
@@ -208,6 +216,21 @@ def test_video_twin_is_decided_by_dups_csv_membership_only(tmp_path):
                        DL + "/va_copy.mp4": "root"}
     assert b2._video_dst(DL + "/va.mp4", UF, "set-merge") == ""
     assert [t["cause"] for t in b2.video_twins] == ["dups-csv"]
+
+
+def test_duplicate_member_names_are_each_planned_once(tmp_path):
+    rows = {UF + "/1.jpg": {"hash": "u1"}, UF + "/2.jpg": {"hash": "u2"},
+            UF + "/3.jpg": {"hash": "u3"}, DL + "/1.jpg": {"hash": "d1"}}
+    clusters = {0: [UF + "/1.jpg", UF + "/2.jpg", UF + "/3.jpg", DL + "/1.jpg"]}
+    setup = _setup(tmp_path, rows, clusters=clusters)
+    plan = _build(setup, order_fn=order_fn("ok"))
+    sim = simulate(plan, setup[1])
+    assert not sim.refused
+    finals = [sim.final_of(rel)[1] for rel in
+              (UF + "/1.jpg", UF + "/2.jpg", UF + "/3.jpg", DL + "/1.jpg")]
+    assert len(set(finals)) == 4
+    report = review(review_ctx(setup[0], plan, setup[1], setup[3], setup[2]))
+    assert report.check("9.order").status == "pass", report.to_text()
 
 
 def test_a_parent_rmdir_waits_for_a_dir_op_child(tmp_path):
