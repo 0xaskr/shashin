@@ -536,8 +536,9 @@ class _Builder:
         """
         def blocks_of(ms: list[_Member]) -> list[list[_Member]]:
             target = [m for m in ms if m.in_target]
-            # the review keeps a "keep" folder in browse (natural-name) order
-            target.sort(key=lambda m: _natural_key(m.order_name))
+            # the review keeps a "keep" folder in browse (natural-name) order, ties by
+            # the catalog order (which is the name itself in one folder)
+            target.sort(key=lambda m: (_natural_key(m.order_name), m.order_name))
             by_src: dict[str, list[_Member]] = defaultdict(list)
             for m in ms:
                 if not m.in_target:
@@ -744,13 +745,15 @@ class _Builder:
                 hub = sorted(u_copies)[0]
                 if not self._claim(hub, "dup-video"):
                     continue
-                dst = P.join(P.parent(hub), P.name(hub))
+                dst = self._video_dst(keeper, P.parent(hub), "dup-video",
+                                      name=P.name(hub))
                 it = self._intent("dup-video", P.parent(hub),
                                   f"{why}; the better copy takes the user-folder copy's place",
                                   "confirm")
                 it.moves.append(self._quarantine(hub, keeper))
-                it.moves.append(_Move(src=keeper, dst=dst, keeper_src=None))
-                self.file_after[keeper] = dst
+                if dst:
+                    it.moves.append(_Move(src=keeper, dst=dst, keeper_src=None))
+                    self.file_after[keeper] = dst
                 u_copies = [r for r in u_copies if r != hub]
             for rel in dc_copies + [r for r in u_copies if P.key(P.parent(r)) == P.key(P.parent(keeper))]:
                 self._add("dup-video", P.parent(rel), self._quarantine(rel, keeper),
@@ -1031,7 +1034,8 @@ class _Builder:
         leaf = parts[-1] if parts else ""
         return self._ascii_folder(leaf) if leaf else "video"
 
-    def _video_dst(self, rel: str, folder: str, kind: str) -> str:
+    def _video_dst(self, rel: str, folder: str, kind: str,
+                   name: str | None = None) -> str:
         """Destination for a set video; ``""`` means it stays where it is.
 
         A name that is free (or whose occupant moves away) is kept. An occupant that
@@ -1041,7 +1045,7 @@ class _Builder:
         anything else is a different video, so the incoming one is renamed to
         ``<ascii source folder>_<name>`` (never ``_2``/``(1)`` suffixes).
         """
-        name = P.name(P.rel(rel))
+        name = name or P.name(P.rel(rel))
         dst = P.join(folder, name)
         key = f"{LIB}:{P.key(dst)}"
         occupant = None

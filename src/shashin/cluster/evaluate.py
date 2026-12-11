@@ -326,9 +326,90 @@ def photo_identity_links(clustering, truth: Truth,
     }
 
 
+# --------------------------------------------------------------- truth exclusions
+def truth_exclusions(truth: Truth) -> dict:
+    """Folders withdrawn from the truth, by reason; multi-set folders are listed (C3).
+
+    ``multi_set_dirs`` folders hold several sets by name: that is a different case
+    from the owner's one-folder-one-set rule, so they stay unlabelled and are listed
+    explicitly instead of being scored.
+    """
+    per_reason: dict[str, Counter] = defaultdict(Counter)
+    for r, why in truth.unlabeled.items():
+        per_reason[why][r.rsplit("/", 1)[0] if "/" in r else ""] += 1
+    multi = [{"folder": d, "images": n}
+             for d, n in sorted(per_reason.get("multi-set", {}).items())]
+    by_reason = {why: {"folders": len(c), "images": sum(c.values())}
+                 for why, c in sorted(per_reason.items())}
+    return {"multi_set": multi, "multi_set_folders": len(multi),
+            "multi_set_images": sum(m["images"] for m in multi), "by_reason": by_reason}
+
+
+# --------------------------------------------------------------- holdout check
+def _holdout_metrics(clustering, truth: Truth, holdout: dict[str, set[str]]) -> dict:
+    """Where did the images hidden from the owner-folder must-link land? (C1 check)
+
+    The owner folder's own cluster is the cluster that holds most of its *kept* images,
+    and a cluster's majority folder is read from its *kept* labelled images, so the
+    held-out images never define their own answer.
+    """
+    covered = set(clustering.assign)
+    held_all = set().union(*holdout.values()) if holdout else set()
+    kept_label = {r: lab for r, lab in truth.label_of.items() if r in covered and r not in held_all}
+    per_cluster: dict[int, Counter] = defaultdict(Counter)
+    for r, label in kept_label.items():
+        c = int(clustering.of(r))
+        if c != NOISE:
+            per_cluster[c][label] += 1
+    majority = {c: min(cnt.items(), key=lambda kv: (-kv[1], kv[0]))[0]
+                for c, cnt in per_cluster.items()}
+    own: dict[str, int | None] = {}
+    for folder, rels in truth.sets.items():
+        counts = Counter(int(clustering.of(r)) for r in rels
+                         if r in covered and r not in held_all and int(clustering.of(r)) != NOISE)
+        own[folder] = min(counts.items(), key=lambda kv: (-kv[1], kv[0]))[0] if counts else None
+    rows = []
+    images = own_hits = maj_hits = 0
+    folders = folders_recovered = 0
+    for folder in sorted(holdout):
+        held = sorted(r for r in holdout[folder] if r in covered and r in truth.label_of)
+        if not held:
+            continue
+        n = len(held)
+        f_own = f_maj = 0
+        for r in held:
+            images += 1
+            p = int(clustering.of(r))
+            if own.get(folder) is not None and p != NOISE and p == own[folder]:
+                own_hits += 1
+                f_own += 1
+            if p != NOISE and majority.get(p) == folder:
+                maj_hits += 1
+                f_maj += 1
+        folders += 1
+        if f_own * 2 >= n:
+            folders_recovered += 1
+        rows.append({"label": folder, "heldout": n, "own_cluster": f_own,
+                     "majority_folder": f_maj,
+                     "own_share": round(f_own / n, 4) if n else 0.0})
+    rows.sort(key=lambda r: (r["own_share"], -r["heldout"], r["label"]))
+    return {
+        "images": images,
+        "folders": folders,
+        "folders_recovered": folders_recovered,
+        "own_cluster": own_hits,
+        "own_cluster_share": round(own_hits / images, 4) if images else 0.0,
+        "majority_folder": maj_hits,
+        "majority_folder_share": round(maj_hits / images, 4) if images else 0.0,
+        "per_folder": rows,
+    }
+
+
 # --------------------------------------------------------------- evaluate
 def evaluate(clustering, truth: Truth, catalog=None,
-             photo_groups: dict[str, str] | None = None) -> dict:
+             photo_groups: dict[str, str] | None = None,
+             holdout: dict[str, set[str]] | None = None,
+             holdout_meta: dict | None = None) -> dict:
     """Score ``clustering`` against ``truth`` on labelled images/items only."""
     items = _items(clustering, truth, photo_groups)
     pd = np.array([p for _, p, _ in items], np.int64)
@@ -370,6 +451,8 @@ def evaluate(clustering, truth: Truth, catalog=None,
         "truth_sets": [],
         "cross_folder": {},
         "identity_links": {},
+        "holdout": {},
+        "truth_exclusions": truth_exclusions(truth),
         "truth_meta": dict(truth.meta),
         "clustering_meta": dict(clustering.meta),
     }
@@ -438,6 +521,10 @@ def evaluate(clustering, truth: Truth, catalog=None,
 
     result["cross_folder"] = _cross_folder(clustering, truth)
     result["identity_links"] = photo_identity_links(clustering, truth, photo_groups)
+    if holdout:
+        ho = _holdout_metrics(clustering, truth, holdout)
+        ho.update(holdout_meta or {})
+        result["holdout"] = ho
     return result
 
 
@@ -494,6 +581,20 @@ def write_reports(result: dict, folder: str) -> list[str]:
                     "cluster", "same_cluster", "majority_folder"])
         files.append(ip)
 
+    ho = result.get("holdout", {})
+    if ho:
+        hp = os.path.join(folder, "holdout.csv")
+        _write_csv(hp, ho.get("per_folder", []),
+                   ["label", "heldout", "own_cluster", "majority_folder", "own_share"])
+        files.append(hp)
+
+    ex = result.get("truth_exclusions", {}).get("multi_set", [])
+    if ex:
+        ep = os.path.join(folder, "truth_excluded.csv")
+        _write_csv(ep, [{"folder": m["folder"], "reason": "multi-set", "images": m["images"]}
+                        for m in ex], ["folder", "reason", "images"])
+        files.append(ep)
+
     tpath = os.path.join(folder, "summary.txt")
     with open(tpath, "w", encoding="utf-8") as f:
         f.write(summary_text(result))
@@ -532,4 +633,18 @@ def summary_text(result: dict) -> str:
     outside = result.get("labelled_outside_input", 0)
     if outside:
         lines.append(f"labelled images outside the clustering input: {outside}")
+    ho = result.get("holdout", {})
+    if ho:
+        frac = f"{ho.get('fraction', 0):.0%}" if ho.get("fraction") else "?"
+        lines.append(
+            f"holdout {frac} (seed {ho.get('seed', 0)}): {ho.get('images', 0)} held-out images "
+            f"of {ho.get('folders', 0)} owner folders; own cluster "
+            f"{ho.get('own_cluster_share', 0):.1%} ({ho.get('own_cluster', 0)}), "
+            f"majority U folder {ho.get('majority_folder_share', 0):.1%} "
+            f"({ho.get('majority_folder', 0)}); "
+            f"{ho.get('folders_recovered', 0)} folders mostly recovered")
+    ex = result.get("truth_exclusions", {})
+    if ex:
+        lines.append(f"truth: {ex.get('multi_set_folders', 0)} multi-set folders "
+                     f"({ex.get('multi_set_images', 0)} images) withdrawn from the truth (C3)")
     return "\n".join(lines) + "\n"

@@ -43,9 +43,21 @@ class UnitClusterer(Clusterer):
     def params(self) -> dict:
         return {k: self.opt(k) for k in [*CORE_DEFAULTS, *self.options]}
 
+    def make_units(self, emb, catalog, photo_groups: dict[str, str] | None = None) -> Units:
+        """Prepare the units; a clusterer may force its own must-link groups here."""
+        return build_units(self.cfg, emb, catalog, photo_groups)
+
+    def time_cut(self) -> bool:
+        """Whether ``finalize`` cuts finished clusters at capture-day jumps."""
+        return True
+
+    def owner_join(self) -> dict:
+        """Extra arguments for the owner-folder split's D/C part assignment (C1)."""
+        return {}
+
     def fit(self, emb, catalog, photo_groups: dict[str, str] | None = None) -> Clustering:
         t0 = time.perf_counter()
-        units = build_units(self.cfg, emb, catalog, photo_groups)
+        units = self.make_units(emb, catalog, photo_groups)
         cl = self.fit_units(units, catalog)
         cl.meta["seconds_units"] = round(time.perf_counter() - t0 - cl.meta.get("seconds", 0.0), 3)
         return cl
@@ -55,7 +67,8 @@ class UnitClusterer(Clusterer):
         t0 = time.perf_counter()
         labels, score, extra = self.labels(units)
         meta = {"algo": self.name, "params": self.params(), **units.meta, **extra}
-        cl = finalize(self.cfg, units, labels, catalog, score, meta)
+        cl = finalize(self.cfg, units, labels, catalog, score, meta, time_cut=self.time_cut(),
+                      owner_join=self.owner_join())
         cl.meta["seconds"] = round(time.perf_counter() - t0, 3)
         return cl
 
@@ -91,7 +104,12 @@ def knn_edges(units: Units, k: int, min_sim: float = -1.0, mutual: bool = False,
     s = np.einsum("ij,ij->i", units.vectors[a], units.vectors[b]).astype(np.float32)
     keep = s >= min_sim
     if gap is not None:
-        keep &= time_compatible(units.day[a], units.day[b], gap)
+        ok = time_compatible(units.day[a], units.day[b], gap)
+        owner = getattr(units, "owner", None)
+        if owner is not None:                      # C1: a U leaf folder is one set
+            same_owner = (owner[a] >= 0) & (owner[a] == owner[b])
+            ok = ok | same_owner
+        keep &= ok
     if not keep.any():
         return empty
     return a[keep], b[keep], s[keep]

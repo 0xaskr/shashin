@@ -151,6 +151,59 @@ def load_photo_groups(cfg, catalog=None, use_hash: bool = True) -> dict[str, str
     return {r: root for root, ms in groups.items() if len(ms) > 1 for r in ms}
 
 
+# ----------------------------------------------------------------- owner folders
+def owner_leaf_folders(cfg, catalog, exclude_multi: bool = True) -> dict[str, list[str]]:
+    """Owner (U) leaf folders that the one-folder-one-set rule treats as a set.
+
+    A leaf is a U folder without media-holding subfolders; multi-set containers are
+    parents and are skipped. Folders listed in ``multi_set_dirs.txt`` hold several
+    sets by name, so they are skipped as well (C3): they stay unlabelled in the
+    evaluation and are never forced into one unit.
+    """
+    from ..tiers import TierContext, Tiers
+    ctx = TierContext.load(cfg, catalog)
+    tiers = Tiers(cfg, ctx)
+    multi = {P.key(d) for d in ctx.multi_set}
+    by_folder: dict[str, list[str]] = defaultdict(list)
+    for f in catalog.images():
+        by_folder[f.folder].append(f.rel)
+    out: dict[str, list[str]] = {}
+    for d in sorted(by_folder):
+        if tiers.of(d) != "U" or d in ctx.parents or tiers.excluded(d):
+            continue
+        if exclude_multi and P.key(d) in multi:
+            continue
+        out[d] = sorted(by_folder[d])
+    return out
+
+
+def folder_rng_seed(seed: int, folder: str) -> int:
+    """Stable per-folder RNG seed (independent of which other folders are known)."""
+    import hashlib
+    h = hashlib.blake2b(f"{seed}\0{folder}".encode("utf-8"), digest_size=8).digest()
+    return int.from_bytes(h, "big")
+
+
+def holdout_split(folders, fraction: float, seed: int = 0) -> dict[str, set[str]]:
+    """Seeded per-folder holdout: hide ``round(fraction * n)`` images of every folder.
+
+    The choice depends only on ``(seed, folder)``, so the same split can be rebuilt by
+    the clusterer (to keep those images out of a must-link) and by the evaluator (to
+    score where they landed) even if one side does not know the other's folder list.
+    """
+    out: dict[str, set[str]] = {}
+    for folder in sorted(folders):
+        rels = sorted(folders[folder])
+        n = min(len(rels), int(round(float(fraction) * len(rels)))) if fraction > 0 else 0
+        if n <= 0:
+            out[folder] = set()
+            continue
+        rng = np.random.default_rng(folder_rng_seed(seed, folder))
+        idx = rng.choice(len(rels), size=n, replace=False)
+        out[folder] = {rels[int(i)] for i in idx}
+    return out
+
+
 # ----------------------------------------------------------------- units
 @dataclass
 class Units:
@@ -164,6 +217,8 @@ class Units:
     folder_names: list[str]
     skipped: list[str] = field(default_factory=list)   # never clustered (excluded / unreadable)
     meta: dict = field(default_factory=dict)
+    owner: np.ndarray | None = None       # (u,) owner-folder id, -1 = ordinary unit (C1)
+    photo_group: np.ndarray | None = None  # (u,) verified photograph group code, -1 = none
 
     def __len__(self) -> int:
         return len(self.members)
@@ -192,11 +247,20 @@ class Units:
         return same
 
 
-def build_units(cfg, emb, catalog=None, photo_groups: dict[str, str] | None = None) -> Units:
-    """Apply exclusion and identity to an EmbeddingSet and compute per-unit time and folder."""
+def build_units(cfg, emb, catalog=None, photo_groups: dict[str, str] | None = None,
+                owner_of_rel: dict[str, int] | None = None) -> Units:
+    """Apply exclusion and identity to an EmbeddingSet and compute per-unit time and folder.
+
+    ``owner_of_rel`` marks the rels of owner (U) leaf folders with their folder id
+    (C1: one folder = one set). A unit whose images all come from one such folder gets
+    that id in ``Units.owner``: the day gate exempts pairs inside the folder and
+    ``finalize`` does not cut the folder apart, so it stays one set across capture
+    days. Held-out images are simply not in the mapping; they behave like D/C images.
+    """
     from ..tiers import TierContext, Tiers
     excluded = Tiers(cfg, TierContext()).excluded
     groups = photo_groups or {}
+    owner_map = owner_of_rel or {}
     kept: list[int] = []
     skipped: list[str] = []
     ex_cache: dict[str, bool] = {}
@@ -210,11 +274,12 @@ def build_units(cfg, emb, catalog=None, photo_groups: dict[str, str] | None = No
     by_key: dict[str, list[int]] = defaultdict(list)
     for j, r in enumerate(rels):
         by_key[groups.get(r, "\0" + r)].append(j)
-    members, valid = [], []
-    for ms in sorted(by_key.values(), key=lambda m: rels[min(m, key=lambda j: rels[j])]):
+    members, member_keys = [], []
+    for key, ms in sorted(by_key.items(), key=lambda kv: rels[min(kv[1], key=lambda j: rels[j])]):
         ms.sort(key=lambda j: rels[j])
         if ok[ms].any():
             members.append(ms)
+            member_keys.append(key)
         else:
             skipped.extend(rels[j] for j in ms)
     vec = np.zeros((len(members), emb.vectors.shape[1]), np.float32)
@@ -228,6 +293,7 @@ def build_units(cfg, emb, catalog=None, photo_groups: dict[str, str] | None = No
     day = np.full(len(members), -1, np.int64)
     folder = np.zeros(len(members), np.int64)
     fsets: list[frozenset[int]] = []
+    owner = np.full(len(members), -1, np.int64)
     for u, ms in enumerate(members):
         ds = Counter(day_ordinal(times.get(rels[j])) for j in ms if rels[j] in times)
         if ds:
@@ -237,19 +303,38 @@ def build_units(cfg, emb, catalog=None, photo_groups: dict[str, str] | None = No
         ids = frozenset(fid.setdefault(f, len(fid)) for f in fc)
         folder[u] = fid[main]
         fsets.append(ids)
+        # A photograph may exist both in an owner folder and as a D/C copy: the unit is
+        # still that owner folder's photograph, so mark it as owner when the owner-map
+        # rels it contains all point at one owner folder (C1 + the identity join below).
+        oids = {owner_map[r] for r in (rels[j] for j in ms) if r in owner_map}
+        if len(oids) == 1:
+            owner[u] = oids.pop()
     names = [""] * len(fid)
     for f, i in fid.items():
         names[i] = f
+    group_code: dict[str, int] = {}
+    photo_group = np.full(len(members), -1, np.int64)
+    for u, key in enumerate(member_keys):
+        if not key.startswith("\0"):          # a verified multi-file photograph group
+            photo_group[u] = group_code.setdefault(key, len(group_code))
     meta = {"images": len(emb.paths), "clustered_images": len(rels), "units": len(members),
             "identity_units": sum(1 for m in members if len(m) > 1),
-            "skipped": len(skipped), "with_time": int((day >= 0).sum())}
-    return Units(rels, members, vec, day, folder, fsets, names, sorted(skipped), meta)
+            "skipped": len(skipped), "with_time": int((day >= 0).sum()),
+            "owner_units": int((owner >= 0).sum())}
+    return Units(rels, members, vec, day, folder, fsets, names, sorted(skipped), meta,
+                 owner, photo_group)
 
 
 # ----------------------------------------------------------------- finishing
 def split_by_time(units: Units, labels: np.ndarray, gap: int) -> np.ndarray:
-    """Cut every cluster into day groups; units without a time join the most similar group."""
+    """Cut every cluster into day groups; units without a time join the most similar group.
+
+    When some units are marked as owner-folder units (C1), they stay in the cluster's
+    first group whatever their day, so one owner folder is never cut apart; only the
+    D/C images around it are split at day jumps.
+    """
     labels = np.asarray(labels, np.int64).copy()
+    owner = getattr(units, "owner", None)
     nxt = int(labels.max(initial=-1)) + 1
     by: dict[int, list[int]] = defaultdict(list)
     for u, c in enumerate(labels):
@@ -257,6 +342,24 @@ def split_by_time(units: Units, labels: np.ndarray, gap: int) -> np.ndarray:
             by[int(c)].append(u)
     for c in sorted(by):
         ms = np.asarray(by[c])
+        if owner is not None:
+            rest = np.asarray([u for u in ms if owner[u] < 0], np.int64)
+            if len(rest) <= 1:
+                continue
+            dg = day_groups(units.day[rest], gap)
+            if len(set(dg.values())) <= 1:
+                continue
+            g = np.array([dg.get(int(d), -1) for d in units.day[rest]])
+            timed = g >= 0
+            if (~timed).any():
+                cents = np.stack([units.vectors[rest[g == k]].mean(axis=0)
+                                  for k in range(g.max() + 1)])
+                cents /= np.maximum(np.linalg.norm(cents, axis=1, keepdims=True), 1e-12)
+                g[~timed] = np.argmax(units.vectors[rest[~timed]] @ cents.T, axis=1)
+            for k in range(1, g.max() + 1):
+                labels[rest[g == k]] = nxt
+                nxt += 1
+            continue
         dg = day_groups(units.day[ms], gap)
         if len(set(dg.values())) <= 1:
             continue
@@ -292,12 +395,83 @@ def relabel(units: Units, labels: np.ndarray) -> np.ndarray:
     return np.array([order.get(int(c), -1) for c in labels], np.int64)
 
 
+def split_by_owner(units: Units, labels: np.ndarray, min_similarity: float = 0.0,
+                   margin: float = 0.01, k: int = 10) -> np.ndarray:
+    """A cluster may hold images of at most one owner folder (one folder = one set).
+
+    Clusters that Leiden merged across owner folders are cut into one part per owner
+    folder. A D/C (non-owner) unit joins, in order:
+
+    (a) the part that holds a verified same-photograph copy of it (``photo_groups``);
+    (b) otherwise the part with the highest mean cosine to the unit, taken over the
+        top-``k`` neighbours inside the cluster (here: over the part's owner units);
+    (c) it becomes noise when that best mean is below ``min_similarity`` (the model's
+        same-folder p25) **and** the margin over the second part is below ``margin``.
+
+    The original cluster keeps its id for the first part; other parts get new ids.
+    """
+    owner = getattr(units, "owner", None)
+    labels = np.asarray(labels, np.int64).copy()
+    if owner is None:
+        return labels
+    pg = getattr(units, "photo_group", None)
+    nxt = int(labels.max(initial=-1)) + 1
+    by: dict[int, list[int]] = defaultdict(list)
+    for u, c in enumerate(labels):
+        if c >= 0:
+            by[int(c)].append(u)
+    for c in sorted(by):
+        ms = np.asarray(by[c], np.int64)
+        own = np.asarray([u for u in ms if owner[u] >= 0], np.int64)
+        oids = sorted({int(owner[u]) for u in own})
+        if len(oids) <= 1:
+            continue
+        parts = {oid: np.asarray([u for u in own if int(owner[u]) == oid], np.int64)
+                 for oid in oids}
+        assigns: dict[int, int | None] = {}
+        for u in ms:
+            u = int(u)
+            if owner[u] >= 0:
+                continue
+            target = None
+            if pg is not None and pg[u] >= 0:
+                for oid in oids:
+                    if bool(np.any(pg[parts[oid]] == pg[u])):
+                        target = oid
+                        break
+            if target is None:
+                scores = []
+                for oid in oids:
+                    sims = units.vectors[parts[oid]] @ units.vectors[u]
+                    kk = min(int(k), len(sims))
+                    scores.append((float(np.sort(sims)[-kk:].mean()), oid))
+                scores.sort(key=lambda t: (-t[0], t[1]))
+                best, oid_best = scores[0]
+                second = scores[1][0] if len(scores) > 1 else -1.0
+                if min_similarity > 0 and best < min_similarity and (best - second) < margin:
+                    assigns[u] = None
+                    continue
+                target = oid_best
+            assigns[u] = target
+        for oid in oids:
+            labels[parts[oid]] = c if oid == oids[0] else nxt
+            if oid != oids[0]:
+                nxt += 1
+        for u, oid in assigns.items():
+            labels[u] = -1 if oid is None else int(labels[parts[oid][0]])
+    return labels
+
+
 def finalize(cfg, units: Units, labels: np.ndarray, catalog=None,
-             unit_score: np.ndarray | None = None, meta: dict | None = None) -> Clustering:
-    """Time cut, minimum size, stable ids, then expand units back to image paths."""
+             unit_score: np.ndarray | None = None, meta: dict | None = None,
+             time_cut: bool = True, owner_join: dict | None = None) -> Clustering:
+    """Time cut, owner-folder split, minimum size, stable ids, then expand to image paths."""
     gap = int(cluster_opt(cfg, "max_day_gap", 2))
     min_cluster = int(cluster_opt(cfg, "min_cluster", 3))
-    lab = split_by_time(units, labels, gap)
+    lab = np.asarray(labels, np.int64).copy()
+    if time_cut:
+        lab = split_by_time(units, lab, gap)
+    lab = split_by_owner(units, lab, **(owner_join or {}))
     lab = relabel(units, drop_small(lab, min_cluster))
     k = int(lab.max(initial=-1)) + 1
     cents = np.zeros((k, units.vectors.shape[1]), np.float32)

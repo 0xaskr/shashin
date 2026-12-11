@@ -23,6 +23,14 @@ def add_parser(sub) -> None:
                    help="saved clustering name (default: <embeddings>-<algo>)")
     p.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
                    help="override a [cluster] option for this run (repeatable)")
+    p.add_argument("--owner-must-link", action="store_true",
+                   help="C1: force each owner (U) leaf folder into one unit "
+                        "(graph option owner_must_link)")
+    p.add_argument("--holdout", type=float, metavar="FRACTION",
+                   help="hide this seeded share of each owner folder from the must-link "
+                        "(graph option holdout; use --holdout 0.2, evaluate with the same split)")
+    p.add_argument("--holdout-seed", type=int, metavar="N",
+                   help="seed of the --holdout split (graph option holdout_seed)")
     p.add_argument("--list", action="store_true", help="list clusterers and their options")
     p.set_defaults(func=run)
 
@@ -114,6 +122,39 @@ def _print_options(name: str) -> None:
     print(f"  {name:10} " + "  ".join(f"{k}={v!r}" for k, v in opts.items()))
 
 
+def _stamp(path: str, **counts) -> dict:
+    """Path plus mtime (and counts) so a saved clustering records its inputs."""
+    out = {"path": path}
+    try:
+        out["mtime"] = int(os.path.getmtime(path))
+    except OSError:
+        out["mtime"] = None
+    out.update(counts)
+    return out
+
+
+def inputs_meta(cfg, cat, emb, emb_name: str, groups: dict[str, str]) -> dict:
+    """The embedding set and the catalog / photos-group stamps a clustering was built from."""
+    from ..catalog import Catalog
+    cat_path = Catalog.default_path(cfg)
+    groups_path = os.path.join(cfg.work, "photos", "groups.csv")
+    groups_meta = (_stamp(groups_path, images=len(groups))
+                   if os.path.exists(groups_path) else None)
+    return {
+        "embeddings": {
+            "name": emb_name,
+            "rows": len(emb),
+            "valid": int(emb.ok.sum()),
+            "backend": emb.meta.get("backend"),
+            "model": emb.meta.get("model"),
+            "dim": int(emb.vectors.shape[1]) if emb.vectors.ndim == 2 else 0,
+            "created": emb.meta.get("created"),
+        },
+        "catalog": _stamp(cat_path, files=len(cat)),
+        "photo_groups": groups_meta,
+    }
+
+
 def run(cfg, args) -> int:
     if args.list:
         for name in sorted(available()):
@@ -155,12 +196,25 @@ def run(cfg, args) -> int:
         emb_name = args.embeddings
     cat = Catalog.load(Catalog.default_path(cfg))
     cc = get_clusterer(cfg, args.algo)
+    known = cc.known_options()
     try:
-        overrides = parse_overrides(args.set, cc.known_options())
+        overrides = parse_overrides(args.set, known)
     except ValueError as e:
         print(f"cluster: {e}")
         return 2
-    apply_overrides(cfg, overrides)
+    cli: dict = {}
+    if args.owner_must_link:
+        cli["owner_must_link"] = True
+    if args.holdout is not None:
+        cli["holdout"] = float(args.holdout)
+    if args.holdout_seed is not None:
+        cli["holdout_seed"] = int(args.holdout_seed)
+    for key in cli:
+        if key not in known:
+            print(f"cluster: this flag needs the graph clusterer's '{key}' option; "
+                  f"{args.algo} does not have it")
+            return 2
+    apply_overrides(cfg, {**overrides, **cli})
     groups = load_photo_groups(cfg, cat)
 
     missing = sum(1 for p in emb.paths if cat.get(p) is None)
@@ -168,6 +222,7 @@ def run(cfg, args) -> int:
           f"{missing} not in catalog")
     print(f"algo {args.algo}: " + "  ".join(f"{k}={v!r}" for k, v in cc.params().items()))
     cl = cc.fit(emb, cat, groups)
+    cl.meta["inputs"] = inputs_meta(cfg, cat, emb, emb_name, groups)
 
     out = args.name or f"{emb_name}-{args.algo}"
     path = Clustering.dir_for(cfg, out)
@@ -181,5 +236,8 @@ def run(cfg, args) -> int:
     if "identity_units" in m:
         print(f"identity: {m['identity_units']} photographs with several versions; "
               f"{m.get('skipped', 0)} images skipped (excluded or unreadable)")
+    if m.get("owner_must_link"):
+        print(f"owner must-link: {m.get('must_link_folders', 0)} U leaf folders -> one unit each; "
+              f"holdout {m.get('holdout', 0):.0%} ({m.get('holdout_images', 0)} images)")
     print(f"clustering -> {path}")
     return 0

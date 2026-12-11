@@ -203,6 +203,63 @@ def test_photo_identity_links_check(tmp_path):
     assert "identity links" in summary_text(res)
 
 
+def test_holdout_check_scores_heldout_images_honestly():
+    _, _, truth = _truth_case()
+    a = f"{CORE}/OutfitA"
+    b = f"{CORE}/OutfitB"
+    assign = {r: 0 for r in _all(a, 6)}
+    assign.update({r: 1 for r in _all(b, 6)})
+    assign[f"{b}/0.jpg"] = 2                     # held-out B image lands in its own cluster
+    holdout = {a: {f"{a}/0.jpg", f"{a}/1.jpg"}, b: {f"{b}/0.jpg"}}
+    res = evaluate(_cl(assign), truth, holdout=holdout,
+                   holdout_meta={"fraction": 0.2, "seed": 0})
+    ho = res["holdout"]
+    assert ho["images"] == 3 and ho["folders"] == 2
+    assert ho["own_cluster"] == 2
+    assert ho["own_cluster_share"] == pytest.approx(2 / 3, abs=1e-4)
+    # B's held-out image sits in a cluster with no *kept* labelled image: no majority
+    assert ho["majority_folder"] == 2
+    assert ho["majority_folder_share"] == pytest.approx(2 / 3, abs=1e-4)
+    assert ho["folders_recovered"] == 1
+    assert ho["fraction"] == 0.2 and ho["seed"] == 0
+
+
+def test_holdout_report_and_summary(tmp_path):
+    _, _, truth = _truth_case()
+    a = f"{CORE}/OutfitA"
+    b = f"{CORE}/OutfitB"
+    assign = {r: 0 for r in _all(a, 6)}
+    assign.update({r: 1 for r in _all(b, 6)})
+    holdout = {a: {f"{a}/0.jpg"}, b: {f"{b}/0.jpg"}}
+    res = evaluate(_cl(assign), truth, holdout=holdout,
+                   holdout_meta={"fraction": 0.2, "seed": 0})
+    files = write_reports(res, str(tmp_path / "eval"))
+    assert any(f.endswith("holdout.csv") for f in files)
+    rows = list(csv.DictReader((tmp_path / "eval" / "holdout.csv").open(encoding="utf-8")))
+    assert {r["label"] for r in rows} == {a, b}
+    assert "holdout 20%" in summary_text(res)
+
+
+def test_multi_set_folders_are_listed_not_labelled(tmp_path):
+    from shashin.tiers import TierContext
+    rows = [(f"{CORE}/OutfitA/{i}.jpg", "2024-01-01 10:00:00") for i in range(6)]
+    rows += [(f"CoserC/Multi/{i}.jpg", "2024-01-01 10:00:00") for i in range(6)]
+    cfg = Config()
+    cfg.workdir = "/nonexistent-shashin-work"
+    cat = Catalog(MediaFile(rel=r, kind="image", taken=t) for r, t in rows)
+    ctx = TierContext.from_catalog(cat, {"CoserC/Multi"})
+    truth = truth_sets(cfg, cat, ctx=ctx)
+    assert "CoserC/Multi" not in truth.sets
+    assign = {f.rel: 0 for f in cat.images()}
+    res = evaluate(_cl(assign), truth)
+    ex = res["truth_exclusions"]
+    assert ex["multi_set_folders"] == 1 and ex["multi_set_images"] == 6
+    assert ex["multi_set"][0]["folder"] == "CoserC/Multi"
+    files = write_reports(res, str(tmp_path / "eval"))
+    assert any(f.endswith("truth_excluded.csv") for f in files)
+    assert "multi-set folders" in summary_text(res)
+
+
 # --------------------------------------------------------------- option parsing
 def test_option_parsing_and_sweeps():
     known = known_options("graph")

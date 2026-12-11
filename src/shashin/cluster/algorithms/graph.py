@@ -31,7 +31,67 @@ class GraphClusterer(UnitClusterer):
         "max_comm_size": 0,       # Leiden: cap a community (0 = no cap)
         "seed": 0,
         "split_max_size": 4000,   # fallback: split components bigger than this
+        # C1: the owner's one-folder-one-set rule. Each U leaf folder becomes one unit
+        # (its main day keeps the day gate for D/C edges); ``holdout`` hides a seeded
+        # fraction of each folder from that must-link so the result can be judged on
+        # images that were not forced in (see evaluate --holdout).
+        "owner_must_link": False,
+        "holdout": 0.0,
+        "holdout_seed": 0,
+        # how a D/C unit joins one of the owner parts when a cluster mixes folders:
+        # identity partner first, else top-k mean cosine to the part; noise when the best
+        # mean is below owner_join_min_similarity (the model's same-folder p25) and the
+        # margin over the second part is below owner_join_margin
+        "owner_join_min_similarity": 0.0,
+        "owner_join_margin": 0.01,
+        "owner_join_k": 10,
     }
+
+    def make_units(self, emb, catalog, photo_groups: dict[str, str] | None = None):
+        """Build units; with ``owner_must_link`` one owner leaf folder = one set.
+
+        Every unit made only of images from one owner leaf folder is marked with that
+        folder id: the day gate exempts pairs inside the folder and ``finalize`` does
+        not cut the folder apart, so a multi-shoot folder stays one set. The day stays
+        the image's own, so scattered D/C copies still match their user photograph by
+        time and the identity check stays honest. ``holdout`` keeps a seeded share of
+        each folder unmarked, so those images cluster like D/C images and can be
+        scored on their own.
+        """
+        from ..constraints import build_units, holdout_split, owner_leaf_folders
+        if not bool(self.opt("owner_must_link")):
+            return build_units(self.cfg, emb, catalog, photo_groups)
+        folders = owner_leaf_folders(self.cfg, catalog)
+        fraction = float(self.opt("holdout"))
+        seed = int(self.opt("holdout_seed"))
+        held = holdout_split(folders, fraction, seed) if fraction > 0 else {}
+        held_all = set().union(*held.values()) if held else set()
+        owner_of_rel = {r: fid for fid, (folder, rels) in enumerate(sorted(folders.items()))
+                        for r in rels if r not in held_all}
+        units = build_units(self.cfg, emb, catalog, photo_groups, owner_of_rel=owner_of_rel)
+        clustered = set(units.rels)
+        units.meta.update({
+            "owner_must_link": True,
+            "must_link_folders": len(folders),
+            "must_link_images": sum(1 for r in owner_of_rel if r in clustered),
+            "holdout": fraction,
+            "holdout_seed": seed,
+            "holdout_images": len(held_all & clustered),
+        })
+        return units
+
+    def time_cut(self) -> bool:
+        """Owner folders are not cut at capture-day jumps; clusters mixing owner folders
+        are separated by ``constraints.split_by_owner`` instead."""
+        return not bool(self.opt("owner_must_link"))
+
+    def owner_join(self) -> dict:
+        """Part assignment for D/C units of a split cluster (identity, then top-k cosine)."""
+        if not bool(self.opt("owner_must_link")):
+            return {}
+        return {"min_similarity": float(self.opt("owner_join_min_similarity")),
+                "margin": float(self.opt("owner_join_margin")),
+                "k": int(self.opt("owner_join_k"))}
 
     def labels(self, units):
         n = len(units)

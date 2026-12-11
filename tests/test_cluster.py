@@ -6,6 +6,7 @@ real library or needs a GPU (``device="numpy"`` fixes the kNN on the CPU).
 import argparse
 import csv
 import json
+import os
 
 import numpy as np
 import pytest
@@ -289,6 +290,155 @@ def test_fuse_drops_unshared_paths():
     assert fused.paths == ["a/2.jpg"] and fused.meta["dropped"] == 1
 
 
+# --------------------------------------------------------------- must-link / holdout
+def test_graph_option_defaults_use_algorithm_default_when_cfg_unset():
+    """Core ClusterCfg leaves algorithm options None; the clusterer's default applies."""
+    cfg = Config()
+    assert cfg.cluster.mutual is None and cfg.cluster.resolution is None
+    cc = get_clusterer(cfg, "graph")
+    assert cc.opt("mutual") is True
+    assert cc.opt("resolution") == 1.0
+    assert cc.opt("owner_must_link") is False
+    assert cc.params()["mutual"] is True
+
+
+def _must_link_library():
+    """Two owner folders; folder A spans two capture days far apart."""
+    v = _blobs(centers=2, per=6, seed=5)
+    rows, vecs = [], []
+    for i in range(6):
+        rows.append((f"{CORE}/OutfitA/{i}.jpg",
+                     "2024-01-01 10:00:00" if i < 3 else "2024-02-01 10:00:00"))
+        vecs.append(v[i])
+    for i in range(6):
+        rows.append((f"{CORE}/OutfitB/{i}.jpg", "2024-01-01 10:00:00"))
+        vecs.append(v[6 + i])
+    cfg, cat, emb = _library(rows)
+    emb = EmbeddingSet(np.asarray(vecs, np.float32), emb.paths, emb.ok, {})
+    return cfg, cat, emb
+
+
+def test_owner_must_link_keeps_one_folder_together_across_days():
+    cfg, cat, emb = _must_link_library()
+    cfg.cluster.max_day_gap = 2
+    cc = get_clusterer(cfg, "graph")
+    for k, val in {"device": "numpy", "knn": 5, "min_similarity": 0.5,
+                   "min_cluster": 3, "owner_must_link": True}.items():
+        setattr(cfg.cluster, k, val)
+    cl = cc.fit(emb, cat)
+    a_ids = {cl.assign[f"{CORE}/OutfitA/{i}.jpg"] for i in range(6)}
+    assert len(a_ids) == 1 and a_ids.pop() >= 0        # one owner folder = one set
+    assert cl.meta["owner_must_link"] is True
+    assert cl.meta["owner_units"] == 12
+
+    # without the must-link the day gate cuts the two shoots apart
+    cfg.cluster.owner_must_link = False
+    cl2 = get_clusterer(cfg, "graph").fit(emb, cat)
+    a_ids2 = {cl2.assign[f"{CORE}/OutfitA/{i}.jpg"] for i in range(6)} - {-1}
+    assert len(a_ids2) >= 2
+
+
+def test_holdout_moves_images_out_of_the_owner_exemption():
+    from shashin.cluster.constraints import holdout_split
+
+    cfg, cat, emb = _must_link_library()
+    cc = get_clusterer(cfg, "graph")
+    for k, val in {"device": "numpy", "knn": 5, "min_similarity": 0.5,
+                   "min_cluster": 3, "owner_must_link": True,
+                   "holdout": 0.25, "holdout_seed": 0}.items():
+        setattr(cfg.cluster, k, val)
+    units = cc.make_units(emb, cat)
+    assert units.meta["holdout_images"] == 4            # round(.25*6) * 2 folders
+    assert units.meta["owner_units"] == 8               # the 4 held-out units are ordinary
+    folders = {f"{CORE}/OutfitA": [f"{CORE}/OutfitA/{i}.jpg" for i in range(6)],
+               f"{CORE}/OutfitB": [f"{CORE}/OutfitB/{i}.jpg" for i in range(6)]}
+    held = holdout_split(folders, 0.25, 0)
+    held_all = {r for rels in held.values() for r in rels}
+    assert units.meta["holdout_images"] == len(held_all)
+    assert units.owner is not None
+    for u, ms in enumerate(units.members):
+        rels = [units.rels[j] for j in ms]
+        is_held = any(r in held_all for r in rels)
+        assert (units.owner[u] < 0) == is_held          # held-out units are not owner units
+
+
+def _owner_leaf_case(tmp_path):
+    rows = []
+    for i in range(3):
+        rows.append((f"{CORE}/OutfitA/{i}.jpg", "2024-01-01 10:00:00"))
+        rows.append((f"{CORE}/Multi/{i}.jpg", "2024-01-01 10:00:00"))
+    rows.append((f"{CORE}/Char2/top.jpg", "2024-01-01 10:00:00"))
+    for i in range(3):
+        rows.append((f"{CORE}/Char2/OutfitB/{i}.jpg", "2024-01-01 10:00:00"))
+    cfg = Config()
+    cfg.workdir = str(tmp_path / "work")
+    os.makedirs(cfg.workdir, exist_ok=True)
+    with open(os.path.join(cfg.workdir, "multi_set_dirs.txt"), "w", encoding="utf-8") as f:
+        f.write(f"{CORE}/Multi")
+    cat = Catalog(MediaFile(rel=r, kind="image", taken=t) for r, t in rows)
+    return cfg, cat
+
+
+def test_owner_leaf_folders_and_holdout_split(tmp_path):
+    from shashin.cluster.constraints import holdout_split, owner_leaf_folders
+    cfg, cat = _owner_leaf_case(tmp_path)
+    folders = owner_leaf_folders(cfg, cat)
+    # multi-set folder and the parent with a media-holding subfolder are not one set
+    assert set(folders) == {f"{CORE}/OutfitA", f"{CORE}/Char2/OutfitB"}
+    assert len(folders[f"{CORE}/OutfitA"]) == 3
+
+    folders = {"a/x": [f"a/x/{i}.jpg" for i in range(10)],
+               "b/y": [f"b/y/{i}.jpg" for i in range(5)]}
+    split = holdout_split(folders, 0.2, seed=3)
+    assert len(split["a/x"]) == 2 and len(split["b/y"]) == 1   # round(0.2*n)
+    assert split == holdout_split(folders, 0.2, seed=3)        # deterministic
+    assert split == holdout_split(folders, 0.2, seed=3)        # and folder-local
+    subset = holdout_split({"a/x": folders["a/x"]}, 0.2, seed=3)
+    assert subset["a/x"] == split["a/x"]
+
+
+def test_owner_unit_with_a_scattered_copy_is_still_an_owner_unit():
+    """A unit that holds a U photograph *and* its D/C copy belongs to the owner folder."""
+    rows = [(f"{CORE}/OutfitA/{i}.jpg", "2024-01-01 10:00:00") for i in range(3)]
+    rows += [(f"{CORE}/DL1 [30P]/0.jpg", "2024-01-01 10:00:00")]
+    cfg, cat, emb = _library(rows)
+    cfg.cluster.owner_must_link = True
+    cfg.cluster.holdout = 0.0
+    cc = get_clusterer(cfg, "graph")
+    groups = {f"{CORE}/OutfitA/0.jpg": "g1", f"{CORE}/DL1 [30P]/0.jpg": "g1"}
+    units = cc.make_units(emb, cat, groups)
+    u = next(u for u, ms in enumerate(units.members)
+             if any(units.rels[j].startswith(f"{CORE}/DL1") for j in ms))
+    assert len(units.members[u]) == 2 and units.owner[u] >= 0
+    assert units.photo_group[u] >= 0
+
+
+def test_split_by_owner_joins_by_identity_then_topk_cosine_and_noise():
+    from shashin.cluster.constraints import Units, split_by_owner
+    # parts A (units 0,1), B (units 2,3); non-owner 4 looks like A, 5 is an identity
+    # copy of A/0 but looks like B, 6 looks like neither part
+    raw = np.array([[1, 0, 0], [1, 0.05, 0], [0, 1, 0], [0.05, 1, 0],
+                    [0.95, 0.05, 0], [0.05, 0.95, 0], [0, 0, 1]], np.float32)
+    v = raw / np.linalg.norm(raw, axis=1, keepdims=True)
+    units = Units(
+        rels=[f"r{i}" for i in range(7)], members=[[i] for i in range(7)],
+        vectors=v, day=np.zeros(7, np.int64), folder=np.arange(7, dtype=np.int64),
+        folder_sets=[frozenset({i}) for i in range(7)],
+        folder_names=[f"f{i}" for i in range(7)],
+        owner=np.array([0, 0, 1, 1, -1, -1, -1], np.int64),
+        photo_group=np.array([5, -1, -1, -1, -1, 5, -1], np.int64))
+    labels = split_by_owner(units, np.zeros(7, np.int64), min_similarity=0.5,
+                            margin=0.01, k=10)
+    assert labels[0] == 0 and labels[1] == 0
+    assert labels[4] == 0                  # cosine picks part A
+    assert labels[5] == 0                  # identity partner wins over cosine (part B)
+    assert labels[2] == labels[3] != 0     # part B keeps its own id
+    assert labels[6] == -1                 # low mean and no margin -> noise
+    loose = split_by_owner(units, np.zeros(7, np.int64), min_similarity=0.0,
+                           margin=0.01, k=10)
+    assert loose[6] == 0                   # without the p25 floor it joins the best part
+
+
 # --------------------------------------------------------------- CLI wiring
 def test_cli_registers_cluster_and_evaluate(tmp_path, capsys):
     from shashin.cli import build_parser, main
@@ -333,3 +483,19 @@ def test_cli_registers_cluster_and_evaluate(tmp_path, capsys):
     assert (tmp_path / "work" / "embeddings" / "fused-x" / "vectors.npy").is_file()
     fused_cl = Clustering.load(Clustering.dir_for(cfg, "fused-x-graph"))
     assert len(fused_cl.clusters) == 3
+    # owner must-link + holdout through the command line; clusters.json records its inputs
+    assert main(["--config", str(toml), "cluster", "--embeddings", "bench", "--algo", "graph",
+                 "--name", "must", "--owner-must-link", "--holdout", "0.2",
+                 "--set", "device=numpy", "--set", "knn=5", "--set", "min_similarity=0.5"]) == 0
+    meta = json.loads(open(os.path.join(Clustering.dir_for(cfg, "must"), "clusters.json"),
+                           encoding="utf-8").read())["meta"]
+    assert meta["owner_must_link"] is True
+    assert meta["holdout"] == 0.2
+    assert meta["inputs"]["embeddings"]["name"] == "bench"
+    assert meta["inputs"]["catalog"]["mtime"] is not None
+    assert len(meta["inputs"]["catalog"]["path"]) > 0
+    assert main(["--config", str(toml), "evaluate", "--clustering", "must",
+                 "--holdout", "0.2"]) == 0
+    report = tmp_path / "work" / "eval" / "must"
+    assert (report / "holdout.csv").is_file()
+    assert "holdout" in (report / "summary.txt").read_text(encoding="utf-8")

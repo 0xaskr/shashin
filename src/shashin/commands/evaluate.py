@@ -37,6 +37,11 @@ def add_parser(sub) -> None:
                         "(days more than GAP apart); default: one folder = one set")
     p.add_argument("--no-parents", action="store_true",
                    help="do not label user folders whose only subfolders are downloads")
+    p.add_argument("--holdout", type=float, default=0.0, metavar="FRACTION",
+                   help="honest C1 check: hide this seeded share of each owner folder from "
+                        "the must-link and score where the held-out images land (e.g. 0.2)")
+    p.add_argument("--holdout-seed", type=int, default=0,
+                   help="seed of the holdout split (default 0)")
     p.add_argument("--raw-count", action="store_true",
                    help="count every image instead of once per photograph group")
     p.add_argument("--out", metavar="DIR", help="report directory (default <workdir>/eval/<name>)")
@@ -46,6 +51,11 @@ def add_parser(sub) -> None:
 # --------------------------------------------------------------- report rows
 def _row(name: str, res: dict, folder: str = "") -> dict:
     m = res.get("metrics", {})
+    il = res.get("identity_links", {})
+    ho = res.get("holdout", {})
+    meta = res.get("clustering_meta", {})
+    units = max(1, int(meta.get("units", 1)))
+    edges = int(meta.get("edges", 0))
     return {
         "combo": name,
         "clusters": res.get("clusters", {}).get("total", 0),
@@ -59,17 +69,21 @@ def _row(name: str, res: dict, folder: str = "") -> dict:
         "pair_f1": m.get("pairwise_f1", 0.0),
         "ari": m.get("ari", 0.0),
         "nmi": m.get("nmi", 0.0),
-        "homogeneity": m.get("homogeneity", 0.0),
-        "completeness": m.get("completeness", 0.0),
         "purity": res.get("purity", {}).get("mean", 0.0),
         "split_90": res.get("split_budget", {}).get("mean_clusters_90", 0.0),
+        "edges": edges,
+        "edge_share": round(edges / units, 3),
+        "id_same": il.get("same_cluster_share", 0.0) if il.get("available") else "",
+        "id_majority": il.get("majority_folder_share", 0.0) if il.get("available") else "",
+        "holdout_own": ho.get("own_cluster_share", "") if ho else "",
+        "holdout_majority": ho.get("majority_folder_share", "") if ho else "",
         "report": folder,
     }
 
 
 TABLE_COLUMNS = ["combo", "clusters", "noise_rate", "b3_precision", "b3_recall", "b3_f1",
-                 "pair_precision", "pair_recall", "ari", "nmi", "homogeneity", "completeness",
-                 "purity", "split_90"]
+                 "pair_f1", "ari", "nmi", "purity", "split_90", "edge_share",
+                 "id_same", "id_majority", "holdout_own", "holdout_majority"]
 
 
 def print_table(rows: list[dict]) -> None:
@@ -118,6 +132,14 @@ def run(cfg, args) -> int:
         groups = load_photo_groups(cfg, cat)
         print(f"identity: counting {len(groups)} images once per photograph group")
 
+    holdout = None
+    if args.holdout and args.holdout > 0:
+        from ..cluster.constraints import holdout_split
+        holdout = holdout_split(truth.sets, args.holdout, args.holdout_seed)
+        held = sum(len(v) for v in holdout.values())
+        print(f"holdout: hiding {held} images ({args.holdout:.0%}, seed {args.holdout_seed}) "
+              f"out of the owner-folder must-link")
+
     if args.clustering:
         from ..cluster.base import Clustering
         folder = Clustering.dir_for(cfg, args.clustering)
@@ -125,7 +147,8 @@ def run(cfg, args) -> int:
             print(f"evaluate: no clustering at {folder}")
             return 2
         cl = Clustering.load(folder)
-        res = evaluate(cl, truth, cat, groups or None)
+        res = evaluate(cl, truth, cat, groups or None, holdout=holdout,
+                       holdout_meta={"fraction": args.holdout, "seed": args.holdout_seed} if holdout else None)
         out = args.out or os.path.join(cfg.work, "eval", _safe(args.clustering))
         files = write_reports(res, out)
         print(summary_text(res))
@@ -134,7 +157,6 @@ def run(cfg, args) -> int:
 
     # embeddings mode: run the clusterer (once per sweep combination)
     from ..cluster.base import get_clusterer
-    from ..cluster.constraints import build_units
     from ..embed.base import EmbeddingSet
 
     emb_dir = EmbeddingSet.dir_for(cfg, args.embeddings)
@@ -163,23 +185,26 @@ def run(cfg, args) -> int:
     else:
         combos = [{**fixed, **c} for c in combos]
 
-    # Units (identity, exclusion, time) do not depend on the swept parameters except
-    # the two fake-time rules, so build them once and reuse the cached kNN.
-    unit_keys = {"fake_time_span", "fake_time_files"}
+    # Units (identity, exclusion, time, must-link) do not depend on the swept parameters
+    # except these; build them once through the clusterer and reuse the cached kNN.
+    unit_keys = {"fake_time_span", "fake_time_files", "owner_must_link",
+                 "holdout", "holdout_seed", "max_day_gap"}
     rebuild_units = any(unit_keys & set(c) for c in combos)
     base_dir = args.out or os.path.join(cfg.work, "eval", _safe(f"{args.embeddings}-{args.algo}"))
     single = len(combos) == 1
     rows: list[dict] = []
     apply_overrides(cfg, fixed)
-    units = None if rebuild_units else build_units(cfg, emb, cat, groups or None)
+    units = None if rebuild_units else cc.make_units(emb, cat, groups or None)
     for i, combo in enumerate(combos):
         name = combo_name(combo)
         apply_overrides(cfg, combo)
         try:
             if units is None:
-                units = build_units(cfg, emb, cat, groups or None)
+                units = cc.make_units(emb, cat, groups or None)
             cl = cc.fit_units(units, cat)
-            res = evaluate(cl, truth, cat, groups or None)
+            res = evaluate(cl, truth, cat, groups or None, holdout=holdout,
+                           holdout_meta={"fraction": args.holdout, "seed": args.holdout_seed}
+                           if holdout else None)
         except Exception as e:  # noqa: BLE001 - one bad combo must not kill the sweep
             print(f"[{i + 1}/{len(combos)}] {name}: FAILED {type(e).__name__}: {e}")
             if rebuild_units:
@@ -194,7 +219,8 @@ def run(cfg, args) -> int:
             print(f"report -> {folder}/")
         else:
             print(f"[{i + 1}/{len(combos)}] {name}: B3 {row['b3_f1']:.4f}  ARI {row['ari']:.4f}  "
-                  f"clusters {row['clusters']}  noise {row['noise_rate']:.1%}")
+                  f"clusters {row['clusters']}  noise {row['noise_rate']:.1%}  "
+                  f"holdout {row['holdout_own']}")
     if not single:
         print()
         print_table(rows)
