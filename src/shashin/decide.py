@@ -787,9 +787,15 @@ class Decider:
             return
         # "none of its files move [to another set's target]" includes the per-image
         # moves into targets, but not the duplicate quarantine that keeps one version
-        # per folder (invariant 5 needs that inside a user folder too)
+        # per folder (invariant 5 needs that inside a user folder too). A stripped
+        # replacement must drop both halves of the pair: the target copy stays where
+        # it is, so it can also not be quarantined as "replaced".
         for d in list(sets) + list(loose):
-            for mapping in (d.bring, d.bring_media, d.replace):
+            for better in [k for k in d.replace if P.key(P.parent(k)) in flagged]:
+                replaced = d.replace.pop(better, None)
+                if replaced:
+                    d.redundant.pop(P.rel(replaced), None)
+            for mapping in (d.bring, d.bring_media):
                 for r in [r for r in mapping if P.key(P.parent(r)) in flagged]:
                     mapping.pop(r, None)
             self._recompute_sources(d)

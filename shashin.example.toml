@@ -20,6 +20,9 @@ ad_patterns = ['^ewm_\d{10,}\.(jpg|png)$']
 # Add publisher / coser specific markers here. All are case-insensitive regexes.
 # download_weak = '写真集|^\d{3}[\s\-_]|^\[|somecoser'
 # not_dump      = 'kancolle'
+# Names you give inside a user folder; such a subfolder stays a user folder even when
+# its title also carries download markers like "[22P 208M]":
+# user_marker   = ' -\d{3}- '
 
 [embed]
 backend = "dinov2"          # see `shashin embed --list`

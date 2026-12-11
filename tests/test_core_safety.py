@@ -95,3 +95,21 @@ def test_root_abs_on_windows_style_root_under_posix():
         pytest.skip("posix mapping only")
     root = P.Root("C:\\Lib")
     assert root.abs("a/b.jpg") == "/mnt/c/Lib/a/b.jpg"
+
+
+def test_user_marker_keeps_an_owner_folder_with_download_tags_a_user_folder():
+    from shashin.tiers import D, U, TierContext, Tiers
+    rels = ["CoserA/CoserA -004- Swimsuit [22P 208M]/1.jpg",
+            "CoserA/CoserA -005- Bunny/1.jpg",
+            "CoserA/Bunny [30P 149M]/1.jpg",
+            "CoserB - Set [20P]/1.jpg"]
+    cat = Catalog([MediaFile(rel=r, kind="image") for r in rels])
+    plain = Tiers(Config(), TierContext.from_catalog(cat))
+    assert plain.of("CoserA/CoserA -004- Swimsuit [22P 208M]") == D
+    cfg = Config()
+    cfg.tiers.user_marker = r" -\d{3}- "
+    t = Tiers(cfg, TierContext.from_catalog(cat))
+    assert t.of("CoserA/CoserA -004- Swimsuit [22P 208M]") == U
+    assert t.of("CoserA/CoserA -005- Bunny") == U
+    assert t.of("CoserA/Bunny [30P 149M]") == D          # no marker: unchanged
+    assert t.of("CoserB - Set [20P]") == D                # top level: marker not used

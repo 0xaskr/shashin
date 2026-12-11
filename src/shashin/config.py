@@ -63,6 +63,9 @@ class TierCfg:
     download_weak: str = r"写真集|^\d{3}[\s\-_]|^\["
     # extra markers for top-level folders only (e.g. 'coser - set' strays)
     download_top: str = r" - "
+    # names the owner gives inside a user folder (e.g. a running set number). A folder
+    # matching this under a user folder is a user folder, whatever else its title says.
+    user_marker: str = r"(?!x)x"
 
 
 @dataclass

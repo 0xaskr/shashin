@@ -332,6 +332,7 @@ class _Builder:
         self._sidecar_problems: list[dict] = []
         self._sidecars_taken: set[str] = set()
         self.video_twins: list[dict] = []
+        self.planned_videos: dict[str, str] = {}    # key(dst) -> source rel of the arrival
         self._review_seen: set[tuple] = set()
 
     # ------------------------------------------------------------------ review
@@ -1034,19 +1035,30 @@ class _Builder:
         """Destination for a set video; ``""`` means it stays where it is.
 
         A name that is free (or whose occupant moves away) is kept. An occupant that
-        stays is classified: same size or same duration (+-1 s) is a *twin* the
-        dedup should probably have caught (recorded in ``video_twins``, video left in
-        place); anything else is a different video, so the incoming one is renamed
-        to ``<ascii source folder>_<name>`` (never ``_2``/``(1)`` suffixes).
+        stays -- in the catalog or already planned to arrive from another set -- is
+        classified: same size or same duration (+-1 s) is a *twin* the dedup should
+        probably have caught (recorded in ``video_twins``, video left in place);
+        anything else is a different video, so the incoming one is renamed to
+        ``<ascii source folder>_<name>`` (never ``_2``/``(1)`` suffixes).
         """
         name = P.name(P.rel(rel))
         dst = P.join(folder, name)
-        occupant = self.cat.lookup(dst)
-        if occupant is None or occupant.rel in self.used or occupant.rel in self.departing:
+        key = f"{LIB}:{P.key(dst)}"
+        occupant = None
+        if key in self.planned_videos:
+            occupant = self.cat.get(self.planned_videos[key])
+        else:
+            found = self.cat.lookup(dst)
+            if found is not None and found.rel not in self.used \
+                    and found.rel not in self.departing:
+                occupant = found
+        if occupant is None:
+            self.planned_videos[key] = P.rel(rel)
             return dst
         src = self.cat.get(P.rel(rel))
         occ = self.cat.get(occupant.rel)
         if src is None or occ is None:
+            self.planned_videos[key] = P.rel(rel)
             return dst
         twin = ""
         if occ.kind == "video":
@@ -1065,10 +1077,10 @@ class _Builder:
             return ""
         label = self._video_label(P.rel(rel))
         candidate = P.join(folder, f"{label}_{name}")
-        if self._too_long(candidate) or self.cat.lookup(candidate) is not None:
+        if self._too_long(candidate) or self._video_taken(candidate):
             candidate = P.join(folder, self._safe_name(f"{label}_{P.stem(name)}")
                                + P.suffix(name))
-        if self._too_long(candidate) or self.cat.lookup(candidate) is not None:
+        if self._too_long(candidate) or self._video_taken(candidate):
             self._flag("video-name-collision", P.rel(rel),
                        f"destination name {name!r} is taken by another video and no "
                        f"safe rename is free", "left in place; resolve by hand")
@@ -1077,7 +1089,13 @@ class _Builder:
                    f"destination name {name!r} is taken by a different video "
                    f"({occ.rel!r}); renamed to {P.name(candidate)!r}",
                    "the incoming video keeps its own name behind a folder label")
+        self.planned_videos[f"{LIB}:{P.key(candidate)}"] = P.rel(rel)
         return candidate
+
+    def _video_taken(self, rel: str) -> bool:
+        if f"{LIB}:{P.key(rel)}" in self.planned_videos:
+            return True
+        return self.cat.lookup(rel) is not None
 
     def _is_uncertain(self, *rels: str) -> bool:
         """PhotoGroups' optional ``confirm`` flag for an uncertain version rank."""

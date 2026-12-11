@@ -107,6 +107,8 @@ class Tiers:
         leaf = ps[-1]
         if par == X:
             return X
+        if par == U and r["user_marker"].search(leaf):
+            return U
         if par == C or self.is_collection_leaf(leaf, folder):
             return C
         if r["download_strong"].search(leaf):
