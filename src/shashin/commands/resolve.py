@@ -44,7 +44,6 @@ def run(cfg, args) -> int:
     cat = Catalog.load(Catalog.default_path(cfg))
     try:
         result = build_resolve(cfg, emb, cat, clustering_name=args.clustering,
-                               precision=args.precision, margin=args.margin,
                                pair_fpr=args.pair_fpr, seed=args.seed)
     except (ValueError, FileNotFoundError) as e:
         print(f"resolve: {e}")

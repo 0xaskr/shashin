@@ -529,6 +529,7 @@ class Decider:
         self._apply_affinity(sets)
         self._follow_media(sets)
         self._duplicate_user_folders(folder_photos)
+        self._dedupe_same_folder_versions(sets, loose, copies)
         all_decisions = list(sets) + list(loose)
         fates = self._fates(all_decisions)
         relocate = self._relocate(fates)
@@ -1113,8 +1114,8 @@ class Decider:
             if P.key(P.parent(P.rel(replaced))) == fkey:
                 d.replace.pop(better, None)
                 d.redundant.pop(P.rel(replaced), None)
-        for r in [r for r in d.redundant if P.key(P.parent(P.rel(r))) == fkey]:
-            d.redundant.pop(r, None)
+        # owner rule: byte-identical copies and lower versions are quarantined whether
+        # or not the set moves -- keep d.redundant entries (invariant 5/dup rule)
         for r in [r for r in d.untouched if P.key(P.parent(P.rel(r))) == fkey]:
             d.untouched.pop(r, None)
         self._recompute_sources(d)
@@ -1152,17 +1153,48 @@ class Decider:
         nd.evidence = self._evidence(nd, set(part_photos), copies, folder_photos, holders)
         return nd
 
+    def _resolve_images(self, folder: str, photos: Iterable[str], copies) -> int:
+        fkey = P.key(folder)
+        return sum(1 for p in photos for r in copies.get(p, [])
+                   if P.key(P.parent(r)) == fkey)
+
+    def _resolve_problem(self, d: SetDecision, row: dict, final: str,
+                         part_photos: set[str], dc_sources: set[str]) -> str:
+        """Why a resolve row cannot be applied safely ('' = it can)."""
+        verdict = str(row.get("verdict") or "").strip().lower()
+        if verdict == "new":
+            return ""
+        if verdict not in ("identity", "auto", "confirm", "stay"):
+            return "unknown-verdict"
+        if not final:
+            return "final-target-missing"
+        if not part_photos:
+            return "part-already-claimed"
+        if P.key(final) != P.key(d.target):
+            if P.key(final) not in self._existing_keys:
+                return "final-target-missing-folder"
+            if P.key(final) in dc_sources:
+                return "target-is-dir-op-source"
+        return ""
+
     def _apply_resolve(self, sets: list[SetDecision], copies, folder_photos) -> None:
         """Owner-approved residual-clustering resolutions (``--resolve``).
 
         Takes precedence over pair_affinity and the image/folder gate for the parts it
         covers: identity/auto move (auto), confirm moves (confirm), stay keeps the
-        part where it is with a ``weak-set-match`` item, new builds a new folder.
+        part where it is with a ``weak-set-match`` item, new builds a new folder. A row
+        the builder cannot apply safely leaves the part where it is, with a review
+        item. Rows that match no decided part fall back to pair/affinity.
         """
         if self.resolve is None:
             self.resolve_stats = {"enabled": False}
             return
         counts: Counter = Counter()
+        images: Counter = Counter()
+        unusable: dict[str, dict] = {}
+        seen: set[tuple[str, str]] = set()
+        dc_sources = {P.key(f) for d in sets for f in d.sources
+                      if self.tiers.of(f) in (D, C)}
         out: list[SetDecision] = []
         for d in sets:
             if d.target_mode == "stay":
@@ -1174,12 +1206,34 @@ class Decider:
                 row = self._resolve_row(d, folder)
                 if row is None:
                     continue
+                seen.add((P.key(folder), str(d.cluster)))
                 if folder not in d.sources:       # an earlier part split removed it
                     continue
                 verdict = str(row.get("verdict") or "").strip().lower()
-                counts[verdict] += 1
                 final = P.rel(str(row.get("final_target") or ""))
                 evidence = str(row.get("evidence") or "")
+                part_photos = self._part_photos(d, folder, copies)
+                n_img = self._resolve_images(folder, part_photos, copies)
+                problem = self._resolve_problem(d, row, final, part_photos, dc_sources)
+                if problem:
+                    info = unusable.setdefault(problem, {"parts": 0, "images": 0})
+                    info["parts"] += 1
+                    info["images"] += n_img
+                    self._strip_part(d, folder)
+                    self.review.append({
+                        "category": "resolve-unusable", "where": folder,
+                        "detail": (f"resolve row for cluster {d.cluster} cannot be "
+                                   f"applied ({problem}); the part stays where it is "
+                                   f"({evidence or 'no evidence text'})"),
+                        "advice": "fix the resolve row (target/part) before the next run",
+                        "data": {"cluster": d.cluster, "verdict": verdict,
+                                 "final_target": final, "reason": problem,
+                                 "n": _int(row, "n"), "evidence": evidence,
+                                 "prob": row.get("prob"),
+                                 "second_target": row.get("second_target")}})
+                    continue
+                counts[verdict] += 1
+                images[verdict] += n_img
                 if verdict == "stay":
                     self._strip_part(d, folder)
                     self.review.append({
@@ -1194,9 +1248,6 @@ class Decider:
                                  "second_target": row.get("second_target"),
                                  "second_prob": row.get("second_prob")}})
                     continue
-                part_photos = self._part_photos(d, folder, copies)
-                if not part_photos:
-                    continue
                 if verdict == "new":
                     part_rels = sorted({r for p in part_photos
                                         for r in copies.get(p, [p])})
@@ -1210,18 +1261,40 @@ class Decider:
                                           mode="new", label=label)
                     nd.severity_override = "confirm"
                     out.append(nd)
-                elif verdict in ("identity", "auto", "confirm") and final:
+                elif verdict in ("identity", "auto", "confirm"):
                     if P.key(final) == P.key(d.target):
                         d.severity_override = "confirm" if verdict == "confirm" else "auto"
                         continue
                     nd = self._split_part(d, part_photos, final, copies, folder_photos)
                     nd.severity_override = "confirm" if verdict == "confirm" else "auto"
                     out.append(nd)
-                else:
-                    self._strip_part(d, folder)
             out.append(d)
         sets[:] = out
-        self.resolve_stats = {"enabled": True, "parts": dict(counts)}
+        uncovered_parts = 0
+        uncovered_images = 0
+        uncovered_verdicts: Counter = Counter()
+        for key, row in self.resolve.rows.items():
+            if key in seen:
+                continue
+            uncovered_parts += 1
+            uncovered_images += _int(row, "n")
+            uncovered_verdicts[str(row.get("verdict") or "").strip().lower()] += 1
+        unknown = {str(r.get("verdict") or "").strip().lower()
+                   for r in getattr(self.resolve, "rows", {}).values()}
+        self.resolve_stats = {
+            "enabled": True,
+            "total_rows": len(self.resolve.rows),
+            "parts": dict(counts),
+            "images": dict(images),
+            "applied_parts": sum(counts.values()),
+            "applied_images": sum(images.values()),
+            "unusable": {k: dict(v) for k, v in unusable.items()},
+            "unusable_parts": sum(v["parts"] for v in unusable.values()),
+            "unusable_images": sum(v["images"] for v in unusable.values()),
+            "uncovered": {"parts": uncovered_parts, "images": uncovered_images,
+                          "verdicts": dict(uncovered_verdicts)},
+            "verdicts_present": sorted(unknown or ()),
+        }
 
     def _follow_media(self, sets: list[SetDecision]) -> None:
         """B1: a source folder that feeds one target almost entirely follows it."""
@@ -1310,6 +1383,51 @@ class Decider:
                     "detail": f"{n} of {smaller} photographs are also in {b!r} "
                               f"(a second user folder)",
                     "advice": "decide by hand which folder to keep; the plan moves nothing"})
+
+    def _dedupe_same_folder_versions(self, sets: list[SetDecision],
+                                     loose: list[SetDecision], copies) -> None:
+        """Invariant 5 even in folders no set targets: one version per photograph.
+
+        A "stay" resolve part (or a part no set wants) can leave two versions of one
+        photograph in the same folder; quarantine the worse copies with the best one
+        as keeper, like the duplicate-in-user-folder rule does for target folders.
+        """
+        targets = {P.key(d.target) for d in sets if d.target_mode != "stay"}
+        mapped: set[str] = set()
+        for d in list(sets) + list(loose):
+            mapped |= {P.rel(r) for name in ("bring", "bring_media", "replace",
+                                             "redundant", "untouched")
+                       for r in getattr(d, name)}
+        by_rel: dict[str, str] = {}
+        for p, rels in copies.items():
+            for r in rels:
+                by_rel[P.rel(r)] = p
+        by_folder: dict[tuple[str, str], list[str]] = defaultdict(list)
+        for rel, p in by_rel.items():
+            folder = P.parent(rel)
+            if self.tiers.of(folder) not in (U, D, C):
+                continue
+            if P.key(folder) in targets:
+                continue                    # target plans already keep one version
+            by_folder[(P.key(folder), p)].append(rel)
+        extra: dict[str, SetDecision] = {}
+        for (_, p), rels in sorted(by_folder.items()):
+            rels = sorted(rels)
+            if len(rels) < 2:
+                continue
+            keeper = min(rels, key=lambda r: (rank_of(self.groups, r), r))
+            for r in rels:
+                if r == keeper or r in mapped:
+                    continue
+                folder = P.parent(r)
+                d = extra.get(P.key(folder))
+                if d is None:
+                    d = SetDecision(cluster=-1, target=folder, target_mode="stay",
+                                    photographs=[])
+                    extra[P.key(folder)] = d
+                    loose.append(d)
+                d.redundant[r] = keeper
+                mapped.add(r)
 
     # ------------------------------------------------------------------ fates
     def _fates(self, sets: list[SetDecision]) -> dict[str, FolderFate]:

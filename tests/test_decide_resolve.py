@@ -2,7 +2,7 @@
 import os
 
 from test_builder_lib import (DL, UF, UF2, make_cat, make_cfg, make_clusters,
-                              make_groups)
+                              make_groups, make_tiers)
 from shashin.decide import Decider, Resolve
 from shashin import paths as P
 
@@ -96,3 +96,51 @@ def test_resolve_csv_is_read_with_its_schema(tmp_path):
     row = res.rows[(P.key(DL), "0")]
     assert row["final_target"] == UF2 and row["verdict"] == "auto"
     assert row["evidence"] == "names match"
+
+
+def test_an_unusable_row_leaves_the_part_and_reviews_it(tmp_path):
+    cfg, cat, pg, clusters = _scenario(tmp_path)
+    dec = _decide(cfg, cat, pg, clusters, resolve=_resolve("auto", final=""))
+    d = dec.sets[0]
+    assert d.target == UF
+    assert DL + "/a.jpg" not in d.bring            # the part stays where it is
+    items = [r for r in dec.review if r["category"] == "resolve-unusable"]
+    assert items and items[0]["data"]["reason"] == "final-target-missing"
+    stats = dec.resolve_stats
+    assert stats["parts"] == {} and stats["unusable"]["final-target-missing"]["parts"] == 1
+    assert stats["unusable_images"] == 2
+
+
+def test_resolve_stay_still_quarantines_a_lower_version(tmp_path):
+    rows = {UF + "/1.jpg": {"hash": "u1"}, UF + "/2.jpg": {"hash": "u2"},
+            UF + "/3.jpg": {"hash": "u3"},
+            UF2 + "/x.jpg": {"hash": "x"},
+            DL + "/a.jpg": {"hash": "a1"}, DL + "/a_dup.jpg": {"hash": "a2"}}
+    cfg = make_cfg(tmp_path)
+    cat = make_cat(cfg, rows)
+    pg = make_groups({"g1": [DL + "/a.jpg", DL + "/a_dup.jpg"]})
+    clusters = {0: [UF + "/1.jpg", UF + "/2.jpg", UF + "/3.jpg",
+                    DL + "/a.jpg", DL + "/a_dup.jpg"]}
+    from shashin.plan.builder import build
+    from shashin.plan.simulate import simulate
+    tiers = make_tiers(cfg, cat)
+    cl = make_clusters(clusters, cat)
+    dec = Decider(cat, tiers, pg, cl, label_fn=lambda rels: None,
+                  resolve=_resolve("stay")).decide()
+    plan = build(cfg, cat, tiers, dec, pg, clustering=cl)
+    sim = simulate(plan, cat)
+    places = sorted(sim.final_of(r)[0] for r in (DL + "/a.jpg", DL + "/a_dup.jpg"))
+    assert places == ["lib", "quar"]                  # one version stays
+    assert not sim.refused
+
+
+def test_an_uncovered_row_falls_back_to_the_affinity_gate(tmp_path):
+    cfg, cat, pg, clusters = _scenario(tmp_path)
+    res = Resolve(rows={(P.key("CoserA/Nowhere"), "0"): {
+        "source_folder": "CoserA/Nowhere", "cluster": "0", "verdict": "auto",
+        "final_target": UF2}})
+    dec = _decide(cfg, cat, pg, clusters, resolve=res)
+    assert dec.resolve_stats["applied_parts"] == 0
+    assert dec.resolve_stats["uncovered"]["parts"] == 1
+    # today's behaviour (target UF) still moves the download photographs
+    assert len(dec.sets[0].bring) == 2

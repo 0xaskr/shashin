@@ -92,10 +92,10 @@ def _clustering(cat):
 def test_name_normalisation_and_tokens():
     assert normalise_text("\uff33\uff25\uff34") == "set"
     assert name_tokens("[42P-1.2GB] Cosplay Red_Set") == ["red"]
-    assert name_tokens("NO.309 Red Set") == ["309", "red"]
+    assert name_tokens("NO.309 Red Set") == ["red"]   # NO.xxx is decoration
     assert running_numbers(C) == {"309"}
     assert overlap_score(["red", "309"], ["309", "red", "x"]) == 1.0
-    assert leaf_clean(C) == leaf_clean(U_N) == "309 red"
+    assert leaf_clean(C) == leaf_clean(U_N) == "red"   # number + decoration stripped
 
 
 def test_traditional_to_simplified_if_zhconv_is_available():
@@ -112,6 +112,15 @@ def _feat(score, emb_delta=0.0, strict=0.0, exact=0.0, number=0.0, tokens=0.0,
             "camera_eq": 0.0, "threshold": 0.87, "date_relative": 0.0}
 
 
+def test_running_numbers_are_explicit_only():
+    assert running_numbers(C) == {"309"}
+    assert running_numbers("CoserA/Random/[42P-29MB] 2020 Set") == set()
+    assert running_numbers("CoserA/Random/254 Frozen2 ELSA") == {"254"}
+    assert running_numbers("CoserA/Random/NO.158 Ina Onsen") == {"158"}
+    assert running_numbers("CoserA/Random/x-158-y") == {"158"}
+    assert running_numbers("CoserA/Random/frozen2") == set()
+
+
 def test_rule_fire_name_and_time_rules():
     feats = {
         "T": _feat(0.95, 0.05, 0.02),                             # top, no name/window
@@ -120,31 +129,44 @@ def test_rule_fire_name_and_time_rules():
         "X": _feat(0.60, -0.2, -0.3),
     }
     fired = {f["rule"]: f["target"] for f in rule_fire(feats, 6)}
-    assert fired == {"R1": "N", "R2": "W"}            # margin too small for R3/R4
+    assert fired == {"R1a": "N", "R2": "W"}           # margin too small for R3/R4
     # time / embedding-only rules
     time_feats = {"T": _feat(0.95, 0.05, 0.02, window=0.8, date=1.0),
                   "X": _feat(0.50, -0.2, -0.3)}
     fired2 = {f["rule"]: f["target"] for f in rule_fire(time_feats, 6)}
     assert fired2 == {"R3": "T", "R4": "T"}
-    # embedding floor: R1 needs emb_delta >= -0.02
+    # embedding floor: R1a needs emb_delta >= -0.02
     assert rule_fire({"N": _feat(0.80, -0.10, -0.10, exact=1.0)}, 6) == []
+    # R1b fires on an explicit shared set number
+    number_feats = {"N": _feat(0.90, 0.0, -0.05, number=1.0),
+                    "X": _feat(0.50, -0.2, -0.3)}
+    assert {f["rule"]: f["target"] for f in rule_fire(number_feats, 6)} == {"R1b": "N"}
     # R3 needs half of the real capture times inside the +-30 min window
     weak = {"T": _feat(0.95, 0.05, 0.02, window=0.4), "X": _feat(0.50, -0.2, -0.3)}
     assert [f["rule"] for f in rule_fire(weak, 6)] == ["R4"]
+    # R2 needs a clear margin over the next matching candidate
+    two = {"A": _feat(0.94, 0.01, -0.05, tokens=0.7),
+           "B": _feat(0.93, 0.01, -0.05, tokens=0.6),
+           "X": _feat(0.50, -0.2, -0.3)}
+    assert rule_fire(two, 6) == []
 
 
 def test_rule_bands_from_measured_precision():
-    stats = {r: {"a": {"n": 0, "correct": 0}, "b": {"n": 0, "correct": 0}} for r in resolve.RULES}
-    stats["R1"]["a"] = {"n": 25, "correct": 25}       # >=20 decisions, 100% -> auto
-    stats["R2"]["a"] = {"n": 10, "correct": 9}        # 90% -> confirm
-    stats["R3"]["a"] = {"n": 8, "correct": 8}
-    stats["R3"]["b"] = {"n": 8, "correct": 8}         # 16 decisions -> confirm
-    stats["R4"]["a"] = {"n": 30, "correct": 22}       # 73% -> stay
+    def st(closed_n, correct, open_n=0):
+        return {"closed": {"n": closed_n, "correct": correct},
+                "open": {"n": open_n}}
+    stats = {r: st(0, 0) for r in resolve.RULES}
+    stats["R1a"] = st(25, 25)                 # >=20 closed, 100% -> auto
+    stats["R1b"] = st(10, 9)                  # 90% -> confirm
+    stats["R2"] = st(20, 19, 4)               # 19/24 = 79% -> stay (open FPs)
+    stats["R3"] = st(30, 30, 2)               # 30/32 = 94% -> confirm
+    stats["R4"] = st(30, 30, 0)               # 100% with >=20 closed -> auto
     bands = rule_bands(stats)
-    assert bands["R1"]["band"] == "auto"
-    assert bands["R2"]["band"] == "confirm"
+    assert bands["R1a"]["band"] == "auto"
+    assert bands["R1b"]["band"] == "confirm"
+    assert bands["R2"]["band"] == "stay"
     assert bands["R3"]["band"] == "confirm"
-    assert bands["R4"]["band"] == "stay"
+    assert bands["R4"]["band"] == "auto"
 
 
 def test_conflicting_rules_give_confirm_with_both_targets():
@@ -155,9 +177,9 @@ def test_conflicting_rules_give_confirm_with_both_targets():
     bands = {r: {"band": "auto", "n": 50, "correct": 50, "precision": 1.0}
              for r in resolve.RULES}
     fired = rule_fire(feats, 6)
-    assert {f["rule"] for f in fired} == {"R1", "R4"}
+    assert {f["rule"] for f in fired} == {"R1a", "R4"}
     verdict, target, p1, p2, second, evidence, rule = resolve._decide(
-        fired, bands, ["a", "b", "c", "d", "e", "f"], "")
+        fired, bands, False)
     assert verdict == "confirm" and target == "N"
     assert "R1" in evidence and "R4" in evidence and "vs" in evidence
 
@@ -172,18 +194,20 @@ def test_build_resolve_decisions_and_outputs(tmp_path, monkeypatch):
     # with enough calibration data the synthetic rules cannot reach 20 decisions, so
     # make every rule trusted here to exercise the decision plumbing
     monkeypatch.setattr(resolve, "rule_bands", lambda stats: {
-        r: {"band": "auto", "n": 50, "correct": 50, "precision": 1.0} for r in resolve.RULES})
+        r: {"band": "auto", "n": 50, "correct": 50, "precision": 1.0}
+        for r in resolve.RULES})
     res = build_resolve(cfg, emb, cat, groups, clustering_name="syn", clustering=cl)
     by_folder = {r["source_folder"]: r for r in res["rows"]}
     assert len(res["rows"]) == 4
     for r in res["rows"]:
         assert set(r).issuperset(RESOLVE_COLUMNS)
-    assert by_folder[DL]["verdict"] == "identity" and by_folder[DL]["final_target"] == U_A
+    assert by_folder[DL]["verdict"] == "auto" and by_folder[DL]["final_target"] == U_A
+    assert "linked 2/4" in by_folder[DL]["evidence"]
     assert by_folder[C]["verdict"] == "auto" and by_folder[C]["final_target"] == U_N
-    assert "R1" in by_folder[C]["evidence"] or "R2" in by_folder[C]["evidence"]
+    assert any(tag in by_folder[C]["evidence"] for tag in ("R1a", "R1b", "R2"))
     assert by_folder[DL2]["final_target"] == U_B
     assert by_folder[NOISE]["verdict"] == "new" and by_folder[NOISE]["final_target"] == ""
-    assert res["counts"]["identity"]["images"] == 4
+    assert res["counts"]["auto"]["images"] >= 4
     assert res["changed"] == sum(1 for r in res["rows"]
                                  if r["final_target"] != r["cluster_target"])
     assert res["spotcheck"]
@@ -192,7 +216,7 @@ def test_build_resolve_decisions_and_outputs(tmp_path, monkeypatch):
     out = str(tmp_path / "resolve")
     files = write_resolve(res, out)
     assert {f.rsplit("/", 1)[-1] for f in files} == {
-        "resolve.csv", "spotcheck.csv", "calibration.json"}
+        "resolve.csv", "spotcheck.csv", "misfires.csv", "calibration.json"}
     with open(tmp_path / "resolve" / "resolve.csv", encoding="utf-8") as f:
         header = next(csv.reader(f))
     assert header == RESOLVE_COLUMNS
@@ -216,5 +240,5 @@ def test_resolve_command(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "verdicts:" in out and "R1" in out
     folder = tmp_path / "work" / "resolve" / "syn"
-    for name in ("resolve.csv", "spotcheck.csv", "calibration.json"):
+    for name in ("resolve.csv", "spotcheck.csv", "misfires.csv", "calibration.json"):
         assert (folder / name).is_file()

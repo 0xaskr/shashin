@@ -474,6 +474,21 @@ class _Builder:
         limit = int(getattr(getattr(self.cfg, "naming", None), "max_path", 240))
         return base + len(P.rel(rel)) > limit
 
+    def _fit_member_name(self, folder: str, new: str) -> str:
+        """Shorten a long stem so the numbered name still fits the path limit."""
+        if not self._too_long(P.join(folder, new)):
+            return new
+        try:
+            base = len(self.cfg.lib.native) + 1
+        except Exception:  # noqa: BLE001
+            return ""
+        limit = int(getattr(getattr(self.cfg, "naming", None), "max_path", 240))
+        ext = P.suffix(new)
+        room = limit - base - len(P.rel(P.join(folder, ""))) - 1 - len(ext)
+        if room < 8:
+            return ""
+        return P.stem(new)[:room] + ext
+
     def _leaving_set(self) -> set[str]:
         out: set[str] = set()
         for it in self.intents:
@@ -1220,9 +1235,16 @@ class _Builder:
         for m, new in zip(plan.members, plan.order_names):
             dst = P.join(plan.folder, new)
             if self._too_long(dst):
+                fitted = self._fit_member_name(plan.folder, new)
+                if not fitted:
+                    self._flag("path-too-long", m.src,
+                               f"final name would exceed the path limit: {dst}", "not moved")
+                    continue
+                new = fitted
+                dst = P.join(plan.folder, new)
                 self._flag("path-too-long", m.src,
-                           f"final name would exceed the path limit: {dst}", "not moved")
-                continue
+                           f"the numbered name was shortened to fit the path limit: {dst}",
+                           "renamed with a shorter stem")
             # a replacement was already moved into the target name by batch 4
             cur = self.file_after.get(m.src, m.src)
             if cur == m.src:
@@ -1962,6 +1984,10 @@ class _Builder:
             plan.sort()
             self._self_heal(plan)
             sim = simulate(plan, self.cat)
+        if self._fix_straggler_names(plan, sim):
+            plan.sort()
+            self._self_heal(plan)
+            sim = simulate(plan, self.cat)
         self._resolve_keepers(plan, sim)
         new_folders = sorted(e.rel for e in sim.state.entries.values()
                              if e.is_dir and e.area == LIB and e.origin is None)
@@ -2000,6 +2026,64 @@ class _Builder:
         summary.update(plan.counts())
         summary["review_items"] = len(plan.review)
         summary["review_by_category"] = dict(Counter(r.category for r in plan.review))
+
+    def _fix_straggler_names(self, plan: Plan, sim) -> bool:
+        """Renumber images a renumbered folder still holds without a prefix.
+
+        A resolve stay/retarget can leave an unplanned image in a folder the set
+        merge renumbers; the review requires 1..n prefixes there, so give the
+        stragglers the next free numbers (with their sidecars) in the name-fix batch.
+        """
+        digits = max(3, int(getattr(getattr(self.cfg, "plan", None),
+                                    "prefix_digits", 3)))
+        planned = {P.rel(op.src) for a in plan.actions for op in a.ops}
+        ops: list[Op] = []
+        for folder in sorted(f for f, d in self.order_decisions.items() if d == "renumber"):
+            finals = [e for e in sim.state.files(LIB)
+                      if e.kind == "image" and P.key(P.parent(e.rel)) == P.key(folder)
+                      and e.area == LIB]
+            if not finals:
+                continue
+            used = []
+            for e in finals:
+                m = re.match(r"^(\d{3,})_", P.name(e.rel))
+                if m:
+                    used.append(int(m.group(1)))
+            used_set = set(used)
+            nxt = 1
+            while nxt in used_set:
+                nxt += 1
+            strays = [e for e in finals
+                      if not re.match(r"^\d{3,}_", P.name(e.rel))
+                      and P.rel(e.rel) not in planned]
+            if not strays:
+                continue
+            for e in sorted(strays, key=lambda x: _natural_key(P.name(x.rel))):
+                while nxt in used_set:
+                    nxt += 1
+                used_set.add(nxt)
+                rel = P.rel(e.rel)
+                stem = P.stem(P.name(rel))
+                stem = re.sub(r"[_\-\s.]+\d{1,4}$", "", stem) or stem
+                new = f"{nxt:0{digits}d}_{stem}{P.suffix(P.name(rel))}"
+                nxt += 1
+                if self._too_long(P.join(folder, new)):
+                    new = self._fit_member_name(folder, new)
+                    if not new:
+                        continue
+                ops.append(_Move(src=rel, dst=P.join(folder, new), role="media"))
+                sc = self.cat.sidecar_of(rel)
+                if sc is not None and sc.rel in self.cat:
+                    sc_new = P.join(folder, P.stem(new) + P.suffix(sc.rel))
+                    if sc.rel in sim.state.entries and not self._too_long(sc_new):
+                        ops.append(_Move(src=P.rel(sc.rel), dst=sc_new, role="sidecar"))
+        if not ops:
+            return False
+        plan.actions.append(Action(id="name-fix-999999", kind="name-fix",
+                                   reason="renumber images a stay/retarget left behind",
+                                   ops=ops, folder="", severity="auto",
+                                   data={"strays": len([o for o in ops if o.role == "media"])}))
+        return True
 
     def _append_rmdirs(self, plan: Plan, sim) -> bool:
         """Append cleanup ``rmdir`` ops for the empty shells (planner M7)."""

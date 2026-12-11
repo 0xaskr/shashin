@@ -200,7 +200,9 @@ def _print_summary(plan, report, out_dir: str) -> None:
         print(f"clusters split by coser: {meta['clusters_split_by_coser']}")
     res = meta.get("resolve") or {}
     if res.get("enabled"):
-        print(f"resolve parts: {res.get('parts')}")
+        print(f"resolve: {res.get('parts')} parts ({res.get('images')} images), "
+              f"unusable {res.get('unusable_parts', 0)}, "
+              f"uncovered {res.get('uncovered', {}).get('parts', 0)}")
     aff = meta.get("affinity_gate") or {}
     if aff.get("enabled"):
         print(f"affinity gate: {aff.get('files_left', 0)} files left, "
@@ -282,7 +284,10 @@ def run(cfg, args) -> int:
     if decisions.split_clusters:
         print(f"clusters split by coser: {decisions.split_clusters}")
     if decisions.resolve_stats.get("enabled"):
-        print(f"resolve parts: {decisions.resolve_stats.get('parts')}")
+        rs = decisions.resolve_stats
+        print(f"resolve parts: {rs.get('parts')} | images: {rs.get('images')} | "
+              f"unusable: {rs.get('unusable_parts', 0)} | "
+              f"uncovered: {rs.get('uncovered', {}).get('parts', 0)}")
     if decisions.affinity_stats.get("enabled"):
         stats = decisions.affinity_stats
         print(f"affinity gate: {stats.get('files_left', 0)} files left in place, "
